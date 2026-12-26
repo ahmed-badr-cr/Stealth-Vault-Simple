@@ -1,8 +1,10 @@
 package com.stealth.vaultnotes
 
+import com.google.gson.Gson
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -78,6 +80,54 @@ class DataModelsTest {
         assertNull(note.reminderTime)
         assertFalse(note.isSecret)
         assertEquals("rtl", note.textDirection)
+    }
+
+    @Test
+    fun sanitizeNote_blankOrNullIdGeneratesUuid() {
+        val blankIdNote = StorageRepository.sanitizeNote(NoteItem(id = "  "))
+        val nullIdNote = Gson().fromJson("""{"id":null}""", NoteItem::class.java)
+            .let { StorageRepository.sanitizeNote(it) }
+
+        assertTrue(blankIdNote.id.isNotBlank())
+        assertTrue(nullIdNote.id.isNotBlank())
+        assertNotNull(java.util.UUID.fromString(blankIdNote.id))
+        assertNotNull(java.util.UUID.fromString(nullIdNote.id))
+    }
+
+    @Test
+    fun sanitizeNote_invalidDirectionDefaultsToRtlAndPreservesLtr() {
+        val invalidDirection = StorageRepository.sanitizeNote(NoteItem(textDirection = "invalid"))
+        val leftToRight = StorageRepository.sanitizeNote(NoteItem(textDirection = "ltr"))
+
+        assertEquals("rtl", invalidDirection.textDirection)
+        assertEquals("ltr", leftToRight.textDirection)
+    }
+
+    @Test
+    fun sanitizeNote_forceSecretClearsReminder() {
+        val note = NoteItem(isSecret = false, reminderTime = 1234L)
+
+        val sanitized = StorageRepository.sanitizeNote(note, forceSecret = true)
+
+        assertTrue(sanitized.isSecret)
+        assertNull(sanitized.reminderTime)
+    }
+
+    @Test
+    fun sanitizeNote_nullableAndMissingStringFieldsBecomeEmptyStrings() {
+        val nullableFields = Gson().fromJson(
+            """{"title":null,"htmlContent":null,"plainTextPreview":null,"drawingPathsJson":null}""",
+            NoteItem::class.java
+        )
+        val missingFields = Gson().fromJson("{}", NoteItem::class.java)
+
+        listOf(nullableFields, missingFields).forEach { raw ->
+            val sanitized = StorageRepository.sanitizeNote(raw)
+            assertEquals("", sanitized.title)
+            assertEquals("", sanitized.htmlContent)
+            assertEquals("", sanitized.plainTextPreview)
+            assertEquals("", sanitized.drawingPathsJson)
+        }
     }
 
     @Test
