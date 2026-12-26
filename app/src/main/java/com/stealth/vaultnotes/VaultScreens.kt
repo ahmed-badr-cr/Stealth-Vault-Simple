@@ -343,7 +343,10 @@ fun SecretVaultScreen(
                 val idx = list.indexOfFirst { it.id == saved.id }
                 val finalNote = saved.copy(isSecret = true)
                 if (idx >= 0) list[idx] = finalNote else list.add(0, finalNote)
-                if (StorageRepository.saveSecretNotes(context, list)) {
+                val ok = withContext(Dispatchers.IO) {
+                    StorageRepository.saveSecretNotes(context, list)
+                }
+                if (ok) {
                     secretNotes = list
                 } else {
                     Toast.makeText(context, AppLanguage.text(context, "Could not save private note.", "تعذّر حفظ الملاحظة الخاصة."), Toast.LENGTH_LONG).show()
