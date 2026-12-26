@@ -319,28 +319,6 @@ object SecurityCrypto {
         return copied
     }
 
-    private fun encryptStreamToFile(context: Context, input: java.io.InputStream, target: File): Long {
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, ensureAesKey(context))
-        var plainSize = 0L
-        FileOutputStream(target).use { fileOut ->
-            fileOut.write(cipher.iv)
-            val buffer = ByteArray(64 * 1024)
-            while (true) {
-                val count = input.read(buffer)
-                if (count < 0) break
-                if (count == 0) continue
-                plainSize += count
-                val encrypted = cipher.update(buffer, 0, count)
-                if (encrypted != null && encrypted.isNotEmpty()) fileOut.write(encrypted)
-            }
-            fileOut.write(cipher.doFinal())
-            fileOut.flush()
-            fileOut.fd.sync()
-        }
-        return plainSize
-    }
-
     fun importAndMoveFileViaSAF(
         context: Context,
         uri: Uri,
