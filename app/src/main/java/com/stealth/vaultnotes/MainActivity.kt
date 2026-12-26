@@ -2,6 +2,7 @@ package com.stealth.vaultnotes
 
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -233,7 +234,7 @@ fun StealthNotesApp(
                     }
                 }
                 if (importedOk) {
-                    publicNotes = refreshedNotes
+                    publicNotes = withContext(Dispatchers.IO) { StorageRepository.loadPublicNotes(context) }
                     Toast.makeText(context, AppLanguage.text(context, "Notes imported successfully ✅", "تم استيراد الملاحظات بنجاح ✅"), Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(context, AppLanguage.text(context, "Invalid backup file.", "ملف النسخة الاحتياطية غير صالح."), Toast.LENGTH_SHORT).show()
