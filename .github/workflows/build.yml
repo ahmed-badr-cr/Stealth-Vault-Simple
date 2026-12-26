@@ -1,10 +1,6 @@
 name: Build Stealth Vault Simple APK
 
 on:
-  push:
-    branches: [ "**" ]
-  pull_request:
-    branches: [ "main", "master" ]
   workflow_dispatch:
 
 permissions:
@@ -12,7 +8,7 @@ permissions:
 
 jobs:
   build-apk:
-    name: Build, Sign & Verify Android APKs
+    name: Build, Sign & Verify Android Release APK
     runs-on: ubuntu-latest
 
     steps:
@@ -49,7 +45,7 @@ jobs:
           test -s "$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks"
           echo "VAULT_KEYSTORE_FILE=$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks" >> "$GITHUB_ENV"
 
-      - name: Build Debug and Release APKs
+      - name: Build Release APK
         env:
           VAULT_KEYSTORE_PASSWORD: ${{ secrets.VAULT_KEYSTORE_PASSWORD }}
           VAULT_KEY_ALIAS: ${{ secrets.VAULT_KEY_ALIAS }}
@@ -62,41 +58,24 @@ jobs:
           fi
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew assembleDebug assembleRelease --no-daemon --stacktrace
+            ./gradlew assembleRelease --no-daemon --stacktrace
           else
-            gradle assembleDebug assembleRelease --no-daemon --stacktrace
+            gradle assembleRelease --no-daemon --stacktrace
           fi
 
-      - name: Verify APK Signatures and Signing Identity
+      - name: Verify Release APK Signature
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
         run: |
           set -euo pipefail
-          DEBUG_APK="app/build/outputs/apk/debug/app-debug.apk"
           RELEASE_APK="app/build/outputs/apk/release/app-release.apk"
-          test -s "$DEBUG_APK"
           test -s "$RELEASE_APK"
           APKSIGNER="$ANDROID_HOME/build-tools/34.0.0/apksigner"
-          "$APKSIGNER" verify --verbose "$DEBUG_APK"
           "$APKSIGNER" verify --verbose "$RELEASE_APK"
-          DEBUG_CERT=$("$APKSIGNER" verify --print-certs "$DEBUG_APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
           RELEASE_CERT=$("$APKSIGNER" verify --print-certs "$RELEASE_APK" | sed -n 's/^Signer #1 certificate SHA-256 digest: //p')
-          test -n "$DEBUG_CERT"
           test -n "$RELEASE_CERT"
-          if [ "$DEBUG_CERT" != "$RELEASE_CERT" ]; then
-            echo "::error::Debug and release APKs were signed with different certificates."
-            exit 1
-          fi
-          echo "Verified identical debug/release signing certificate: $RELEASE_CERT"
-          ls -lh "$DEBUG_APK" "$RELEASE_APK"
-
-      - name: Upload Debug APK Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Stealth-Vault-Simple-Debug-APK
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-          retention-days: 30
+          echo "Verified release signing certificate: $RELEASE_CERT"
+          ls -lh "$RELEASE_APK"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -104,4 +83,4 @@ jobs:
           name: Stealth-Vault-Simple-v1.0.0-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
-          retention-days: 90
+          retention-days: 3
