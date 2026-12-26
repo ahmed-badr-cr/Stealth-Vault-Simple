@@ -1010,13 +1010,18 @@ fun SecretVaultScreen(
                                                 IconButton(onClick = {
                                                     val updated = vaultFiles.filterNot { it.id == item.id }
                                                     if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                        val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                        val cleanupFailed = blob.exists() && !blob.delete() && blob.exists()
                                                         vaultFiles = updated.toMutableList()
-                                                        if (cleanupFailed) {
-                                                            Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
-                                                        } else {
-                                                            Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
+                                                        scope.launch {
+                                                            val cleanupFailed = withContext(Dispatchers.IO) {
+                                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
+                                                                blob.exists() && !blob.delete() && blob.exists()
+                                                            }
+                                                            if (cleanupFailed) {
+                                                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
+                                                                Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
+                                                            } else {
+                                                                Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
+                                                            }
                                                         }
                                                     } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show()
                                                 }) { Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = Color(0xFFFF5252)) }
