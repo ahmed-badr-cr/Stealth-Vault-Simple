@@ -16,6 +16,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.LruCache
 import android.os.ParcelFileDescriptor
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -121,8 +122,8 @@ fun SecretVaultScreen(
     val dateFormatter = remember { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()) }
 
     var currentTab by remember { mutableIntStateOf(0) }
-    var vaultFiles by remember { mutableStateOf(StorageRepository.loadVaultFiles(context)) }
-    var secretNotes by remember { mutableStateOf(StorageRepository.loadSecretNotes(context)) }
+    var vaultFiles by remember { mutableStateOf<MutableList<VaultFileItem>>(mutableListOf()) }
+    var secretNotes by remember { mutableStateOf<MutableList<NoteItem>>(mutableListOf()) }
     var searchQuery by remember { mutableStateOf("") }
     var sortOption by remember { mutableStateOf(SortOption.DATE_DESC) }
     val vaultViewPrefs = remember { context.getSharedPreferences("vault_view_preferences", Context.MODE_PRIVATE) }
@@ -139,16 +140,7 @@ fun SecretVaultScreen(
     var busyMessage by remember { mutableStateOf("") }
 
     var savedSubFolders by remember(currentTab) {
-        mutableStateOf(
-            StorageRepository.loadVaultFolders(
-                context,
-                when (currentTab) {
-                    0 -> VaultMediaType.PHOTO
-                    1 -> VaultMediaType.VIDEO
-                    else -> VaultMediaType.DOCUMENT
-                }
-            )
-        )
+        mutableStateOf(mutableListOf("General"))
     }
 
     val selectedIds = remember { mutableStateListOf<String>() }
@@ -169,7 +161,9 @@ fun SecretVaultScreen(
                         runCatching { VaultTransferManager.recoverPending(context) }
                     }
                     if (!SecurityCrypto.isVaultSessionUnlocked()) return@launch
-                    vaultFiles = StorageRepository.loadVaultFiles(context)
+                    vaultFiles = withContext(Dispatchers.IO) {
+                        StorageRepository.loadVaultFiles(context)
+                    }
                     isBusy = false
                     busyMessage = ""
                     selectedIds.clear()
@@ -193,6 +187,21 @@ fun SecretVaultScreen(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
     LaunchedEffect(currentTab) {
+        val folderType = when (currentTab) {
+            0 -> VaultMediaType.PHOTO
+            1 -> VaultMediaType.VIDEO
+            else -> VaultMediaType.DOCUMENT
+        }
+        val loaded = withContext(Dispatchers.IO) {
+            Triple(
+                StorageRepository.loadVaultFiles(context),
+                StorageRepository.loadSecretNotes(context),
+                StorageRepository.loadVaultFolders(context, folderType)
+            )
+        }
+        vaultFiles = loaded.first
+        secretNotes = loaded.second
+        savedSubFolders = loaded.third
         currentSubFolder = savedSubFolders.firstOrNull() ?: "General"
         selectedIds.clear()
     }
@@ -486,13 +495,17 @@ fun SecretVaultScreen(
                             }
                             if (StorageRepository.saveVaultFiles(context, updated)) {
                                 if (currentTab == 4) {
-                                    var cleanupFailures = 0
-                                    selectedItems.forEach { item ->
-                                        val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                        if (blob.exists() && !blob.delete() && blob.exists()) cleanupFailures++
-                                    }
-                                    if (cleanupFailures > 0) {
-                                        Toast.makeText(context, AppLanguage.text(context, "$cleanupFailures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $cleanupFailures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
+                                    scope.launch {
+                                        val cleanupFailures = withContext(Dispatchers.IO) {
+                                            selectedItems.count { item ->
+                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
+                                                blob.exists() && !blob.delete() && blob.exists()
+                                            }
+                                        }
+                                        if (cleanupFailures > 0) {
+                                            CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $cleanupFailures item(s)")
+                                            Toast.makeText(context, AppLanguage.text(context, "$cleanupFailures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $cleanupFailures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
+                                        }
                                     }
                                 }
                                 vaultFiles = updated.toMutableList()
@@ -895,10 +908,17 @@ fun SecretVaultScreen(
                                                         IconButton(onClick = {
                                                             val updated = vaultFiles.filterNot { it.id == item.id }
                                                             if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                                val cleanupFailed = blob.exists() && !blob.delete() && blob.exists()
                                                                 vaultFiles = updated.toMutableList()
-                                                                if (cleanupFailed) Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
+                                                                scope.launch {
+                                                                    val cleanupFailed = withContext(Dispatchers.IO) {
+                                                                        val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
+                                                                        blob.exists() && !blob.delete() && blob.exists()
+                                                                    }
+                                                                    if (cleanupFailed) {
+                                                                        CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
+                                                                        Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
+                                                                    }
+                                                                }
                                                             } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show()
                                                         }, modifier = Modifier.size(30.dp)) {
                                                             Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = Color(0xFFFF5252),
@@ -990,13 +1010,18 @@ fun SecretVaultScreen(
                                                 IconButton(onClick = {
                                                     val updated = vaultFiles.filterNot { it.id == item.id }
                                                     if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                        val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                        val cleanupFailed = blob.exists() && !blob.delete() && blob.exists()
                                                         vaultFiles = updated.toMutableList()
-                                                        if (cleanupFailed) {
-                                                            Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
-                                                        } else {
-                                                            Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
+                                                        scope.launch {
+                                                            val cleanupFailed = withContext(Dispatchers.IO) {
+                                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
+                                                                blob.exists() && !blob.delete() && blob.exists()
+                                                            }
+                                                            if (cleanupFailed) {
+                                                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
+                                                                Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
+                                                            } else {
+                                                                Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
+                                                            }
                                                         }
                                                     } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show()
                                                 }) { Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = Color(0xFFFF5252)) }
@@ -1198,16 +1223,20 @@ fun SecretVaultScreen(
                             val trashedFiles = vaultFiles.filter { it.isTrashed }
                             val updated = vaultFiles.filterNot { it.isTrashed }.toMutableList()
                             if (StorageRepository.saveVaultFiles(context, updated)) {
-                                var cleanupFailures = 0
-                                trashedFiles.forEach { item ->
-                                    val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                    if (blob.exists() && !blob.delete() && blob.exists()) cleanupFailures++
-                                }
                                 vaultFiles = updated
-                                if (cleanupFailures == 0) {
-                                    Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
-                                } else {
-                                    Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
+                                scope.launch {
+                                    val cleanupFailures = withContext(Dispatchers.IO) {
+                                        trashedFiles.count { item ->
+                                            val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
+                                            blob.exists() && !blob.delete() && blob.exists()
+                                        }
+                                    }
+                                    if (cleanupFailures == 0) {
+                                        Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
+                                        Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
+                                    }
                                 }
                             } else {
                                 Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
@@ -1382,6 +1411,8 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val videoWidth = if (rotation % 180 != 0) rawHeight else rawWidth
             val videoHeight = if (rotation % 180 != 0) rawWidth else rawHeight
+            val cacheKey = "video_${item.id}_$targetSize"
+            VaultThumbnailCache.get(cacheKey)?.let { return it to duration }
 
             fun extractFrame(timeUs: Long): Bitmap? {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
@@ -1418,9 +1449,11 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
                     true
                 ).also { if (it !== frame) frame.recycle() }
             }
+            VaultThumbnailCache.put(cacheKey, bitmap)
             bitmap to duration
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        CrashReportManager.recordEvent(context, "Vault video thumbnail decode failed", e)
         null to null
     } finally {
         try { retriever.release() } catch (_: Exception) {}
@@ -1506,16 +1539,35 @@ private fun decodeExifOrientedBitmap(file: File, targetSize: Int): Bitmap? {
     }
 }
 
+private object VaultThumbnailCache {
+    private val maxSizeKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L)
+        .toInt().coerceIn(8 * 1024, 48 * 1024)
+    private val cache = object : LruCache<String, Bitmap>(maxSizeKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) cache.put(key, bitmap)
+    }
+}
+
 private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targetSize: Int): Bitmap? {
+    val cacheKey = "photo_${item.id}_$targetSize"
+    VaultThumbnailCache.get(cacheKey)?.let { return it }
     var decryptedFile: File? = null
     return try {
         decryptedFile = SecurityCrypto.decryptFileToTempCache(context, item)
         if (decryptedFile == null || !decryptedFile.exists()) {
             null
         } else {
-            decodeExifOrientedBitmap(decryptedFile, targetSize)
+            decodeExifOrientedBitmap(decryptedFile, targetSize)?.also {
+                VaultThumbnailCache.put(cacheKey, it)
+            }
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        CrashReportManager.recordEvent(context, "Vault photo thumbnail decode failed", e)
         null
     } finally {
         SecurityCrypto.deletePreviewIfTemporary(context, decryptedFile)
@@ -1532,6 +1584,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
     val currentItem = items.getOrNull(pagerState.currentPage)
     var activePreview by remember { mutableStateOf<File?>(null) }
+    var previewFailed by remember { mutableStateOf(false) }
     var playerLoadStartedAt by remember { mutableLongStateOf(0L) }
 
     // This is the only ExoPlayer instance owned by the media viewer.
@@ -1569,6 +1622,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                previewFailed = true
                 val item = currentItemState.value
                 CrashReportManager.recordEvent(
                     context,
@@ -1608,6 +1662,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
 
         val previousPreview = activePreview
         activePreview = null
+        previewFailed = false
         SecurityCrypto.deletePreviewIfTemporary(context, previousPreview)
 
         if (currentItem != null) {
@@ -1618,6 +1673,9 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 "Preview decryption finished page=${pagerState.currentPage} mediaType=${currentItem.mediaType.name} item=${currentItem.id.take(8)} durationMs=${SystemClock.elapsedRealtime() - decryptStartedAt} success=${preview != null}"
             )
 
+            if (preview == null && items.getOrNull(pagerState.currentPage)?.id == currentItem.id) {
+                previewFailed = true
+            }
             if (preview != null) {
                 // LaunchedEffect is cancelled when the page changes. Never publish a stale result.
                 if (items.getOrNull(pagerState.currentPage)?.id == currentItem.id) {
@@ -1659,7 +1717,14 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     val currentBitmap by produceState<Bitmap?>(initialValue = null, activePreview, currentItem?.id) {
         value = if (currentItem?.mediaType == VaultMediaType.PHOTO && activePreview != null) {
             withContext(Dispatchers.IO) {
-                decodeExifOrientedBitmap(activePreview!!, 2048)
+                try {
+                    decodeExifOrientedBitmap(activePreview!!, 2048)
+                } catch (e: Exception) {
+                    CrashReportManager.recordEvent(context, "Vault viewer photo decode failed", e)
+                    null
+                }
+            }.also { decoded ->
+                if (decoded == null) previewFailed = true
             }
         } else null
     }
@@ -1677,7 +1742,15 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 Box(Modifier.fillMaxSize().background(Color.Black))
             } else if (activePreview == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Color(0xFF69F0AE))
+                    if (previewFailed) {
+                        Text(
+                            AppLanguage.text(context, "Unable to load this media preview. Try again or restore the file.", "تعذّر تحميل معاينة هذا الملف. حاول مرة أخرى أو استعد الملف."),
+                            color = Color.White,
+                            modifier = Modifier.padding(24.dp)
+                        )
+                    } else {
+                        CircularProgressIndicator(color = Color(0xFF69F0AE))
+                    }
                 }
             } else if (item.mediaType == VaultMediaType.PHOTO) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1688,6 +1761,14 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
+                    } else if (previewFailed) {
+                        Text(
+                            AppLanguage.text(context, "Unable to decode this photo preview.", "تعذّر فك ترميز معاينة هذه الصورة."),
+                            color = Color.White,
+                            modifier = Modifier.padding(24.dp)
+                        )
+                    } else {
+                        CircularProgressIndicator(color = Color(0xFF69F0AE))
                     }
                 }
             } else if (item.mediaType == VaultMediaType.VIDEO) {

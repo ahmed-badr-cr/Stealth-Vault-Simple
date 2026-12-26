@@ -376,7 +376,8 @@ class VaultTransferService : Service() {
                     else -> false
                 }
                 if (success) file.delete()
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                CrashReportManager.recordEvent(this@VaultTransferService, "Vault background transfer failed", e)
                 success = false
             } finally {
                 if (activeTransferId == transferId) {
@@ -474,7 +475,47 @@ class VaultTransferService : Service() {
                 check(item.sizeBytes <= 0L || counted.bytesWritten == item.sizeBytes) {
                     "Exported file size does not match the stored size"
                 }
-                check(created.renameTo(item.originalName)) { "Unable to finalize exported filename" }
+                val renamed = try {
+                    created.renameTo(item.originalName)
+                } catch (renameError: Exception) {
+                    CrashReportManager.recordEvent(this, "Vault transfer SAF rename failed; using copy fallback", renameError)
+                    false
+                }
+                if (!renamed) {
+                    // Some SAF providers cannot rename documents. Copy the completed
+                    // temporary document into a newly created final-name document instead.
+                    val fallback = destination.createFile(item.mimeType, item.originalName)
+                        ?: throw IllegalStateException("Unable to create final destination document")
+                    entry.targetUri = fallback.uri.toString()
+                    VaultTransferManager.writeJournal(journalFile, journal, key)
+                    try {
+                        val source = contentResolver.openInputStream(created.uri)
+                            ?: throw IllegalStateException("Unable to reopen temporary destination")
+                        val fallbackOutput = contentResolver.openOutputStream(fallback.uri)
+                            ?: throw IllegalStateException("Unable to open final destination")
+                        var fallbackBytes = 0L
+                        source.use { input ->
+                            fallbackOutput.use { output ->
+                                val buffer = ByteArray(64 * 1024)
+                                while (true) {
+                                    val count = input.read(buffer)
+                                    if (count < 0) break
+                                    if (count == 0) continue
+                                    output.write(buffer, 0, count)
+                                    fallbackBytes += count
+                                }
+                                output.flush()
+                            }
+                        }
+                        check(fallbackBytes == counted.bytesWritten) {
+                            "Fallback export size does not match the completed temporary document"
+                        }
+                        check(created.delete()) { "Unable to remove temporary destination document" }
+                    } catch (fallbackError: Exception) {
+                        fallback.delete()
+                        throw fallbackError
+                    }
+                }
                 entry.state = "OUTPUT_COMPLETE"
                 VaultTransferManager.writeJournal(journalFile, journal, key)
 
@@ -494,9 +535,12 @@ class VaultTransferService : Service() {
                         completed++
                     }
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
+                CrashReportManager.recordEvent(this, "Vault transfer export item failed", e)
                 if (entry.state == "COPYING") {
-                    created.delete()
+                    if (!created.delete() && created.exists()) {
+                        CrashReportManager.recordEvent(this, "Vault transfer temporary destination cleanup failed")
+                    }
                     entry.state = "FAILED"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                 }
