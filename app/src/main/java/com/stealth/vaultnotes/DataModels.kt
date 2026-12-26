@@ -18,7 +18,7 @@ data class NoteItem(
     var title: String = "",
     var htmlContent: String = "",
     var plainTextPreview: String = "",
-    var drawingPathsJson: String? = null,
+    var drawingPathsJson: String? = "",
     var isPinned: Boolean = false,
     var isTrashed: Boolean = false,
     var trashedAt: Long? = null,
