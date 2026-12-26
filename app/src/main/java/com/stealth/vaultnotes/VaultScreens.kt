@@ -16,6 +16,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.LruCache
 import android.os.ParcelFileDescriptor
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -1382,6 +1383,8 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val videoWidth = if (rotation % 180 != 0) rawHeight else rawWidth
             val videoHeight = if (rotation % 180 != 0) rawWidth else rawHeight
+            val cacheKey = "video_${item.id}_$targetSize"
+            VaultThumbnailCache.get(cacheKey)?.let { return it to duration }
 
             fun extractFrame(timeUs: Long): Bitmap? {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
@@ -1418,9 +1421,11 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
                     true
                 ).also { if (it !== frame) frame.recycle() }
             }
+            VaultThumbnailCache.put(cacheKey, bitmap)
             bitmap to duration
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        CrashReportManager.recordEvent(context, "Vault video thumbnail decode failed", e)
         null to null
     } finally {
         try { retriever.release() } catch (_: Exception) {}
@@ -1506,16 +1511,35 @@ private fun decodeExifOrientedBitmap(file: File, targetSize: Int): Bitmap? {
     }
 }
 
+private object VaultThumbnailCache {
+    private val maxSizeKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L)
+        .toInt().coerceIn(8 * 1024, 48 * 1024)
+    private val cache = object : LruCache<String, Bitmap>(maxSizeKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            (value.byteCount / 1024).coerceAtLeast(1)
+    }
+
+    fun get(key: String): Bitmap? = cache.get(key)
+    fun put(key: String, bitmap: Bitmap) {
+        if (!bitmap.isRecycled) cache.put(key, bitmap)
+    }
+}
+
 private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targetSize: Int): Bitmap? {
+    val cacheKey = "photo_${item.id}_$targetSize"
+    VaultThumbnailCache.get(cacheKey)?.let { return it }
     var decryptedFile: File? = null
     return try {
         decryptedFile = SecurityCrypto.decryptFileToTempCache(context, item)
         if (decryptedFile == null || !decryptedFile.exists()) {
             null
         } else {
-            decodeExifOrientedBitmap(decryptedFile, targetSize)
+            decodeExifOrientedBitmap(decryptedFile, targetSize)?.also {
+                VaultThumbnailCache.put(cacheKey, it)
+            }
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        CrashReportManager.recordEvent(context, "Vault photo thumbnail decode failed", e)
         null
     } finally {
         SecurityCrypto.deletePreviewIfTemporary(context, decryptedFile)
@@ -1532,6 +1556,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
     val currentItem = items.getOrNull(pagerState.currentPage)
     var activePreview by remember { mutableStateOf<File?>(null) }
+    var previewFailed by remember { mutableStateOf(false) }
     var playerLoadStartedAt by remember { mutableLongStateOf(0L) }
 
     // This is the only ExoPlayer instance owned by the media viewer.
@@ -1569,6 +1594,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                previewFailed = true
                 val item = currentItemState.value
                 CrashReportManager.recordEvent(
                     context,
@@ -1608,6 +1634,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
 
         val previousPreview = activePreview
         activePreview = null
+        previewFailed = false
         SecurityCrypto.deletePreviewIfTemporary(context, previousPreview)
 
         if (currentItem != null) {
@@ -1618,6 +1645,9 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 "Preview decryption finished page=${pagerState.currentPage} mediaType=${currentItem.mediaType.name} item=${currentItem.id.take(8)} durationMs=${SystemClock.elapsedRealtime() - decryptStartedAt} success=${preview != null}"
             )
 
+            if (preview == null && items.getOrNull(pagerState.currentPage)?.id == currentItem.id) {
+                previewFailed = true
+            }
             if (preview != null) {
                 // LaunchedEffect is cancelled when the page changes. Never publish a stale result.
                 if (items.getOrNull(pagerState.currentPage)?.id == currentItem.id) {
@@ -1677,7 +1707,15 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 Box(Modifier.fillMaxSize().background(Color.Black))
             } else if (activePreview == null) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = Color(0xFF69F0AE))
+                    if (previewFailed) {
+                        Text(
+                            AppLanguage.text(context, "Unable to load this media preview. Try again or restore the file.", "تعذّر تحميل معاينة هذا الملف. حاول مرة أخرى أو استعد الملف."),
+                            color = Color.White,
+                            modifier = Modifier.padding(24.dp)
+                        )
+                    } else {
+                        CircularProgressIndicator(color = Color(0xFF69F0AE))
+                    }
                 }
             } else if (item.mediaType == VaultMediaType.PHOTO) {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1688,6 +1726,14 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
+                    } else if (previewFailed) {
+                        Text(
+                            AppLanguage.text(context, "Unable to decode this photo preview.", "تعذّر فك ترميز معاينة هذه الصورة."),
+                            color = Color.White,
+                            modifier = Modifier.padding(24.dp)
+                        )
+                    } else {
+                        CircularProgressIndicator(color = Color(0xFF69F0AE))
                     }
                 }
             } else if (item.mediaType == VaultMediaType.VIDEO) {
