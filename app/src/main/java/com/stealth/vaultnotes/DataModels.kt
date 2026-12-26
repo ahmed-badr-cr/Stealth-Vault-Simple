@@ -87,7 +87,7 @@ object StorageRepository {
         else if (target.exists() && backup.exists()) backup.delete()
     }
 
-    private fun writeAtomically(target: File, bytes: ByteArray): Boolean {
+    private fun writeAtomically(context: Context, target: File, bytes: ByteArray): Boolean {
         val parent = target.parentFile ?: return false
         if (!parent.exists() && !parent.mkdirs()) return false
         val temp = File(parent, target.name + "." + UUID.randomUUID() + ".tmp")
@@ -119,8 +119,11 @@ object StorageRepository {
                 }
             }
             true
-        } catch (_: Exception) {
-            temp.delete()
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository atomic write failed", e)
+            if (temp.exists() && !temp.delete() && temp.exists()) {
+                CrashReportManager.recordEvent(context, "StorageRepository temporary-file cleanup failed")
+            }
             false
         }
     }
@@ -186,7 +189,7 @@ object StorageRepository {
     fun savePublicNotes(context: Context, notes: List<NoteItem>): Boolean {
         if (publicNotesUnreadable) return false
         val clean = notes.map { sanitizeNote(it, forceSecret = false) }
-        val saved = writeAtomically(publicNotesFile(context), gson.toJson(clean).toByteArray(Charsets.UTF_8))
+        val saved = writeAtomically(context, publicNotesFile(context), gson.toJson(clean).toByteArray(Charsets.UTF_8))
         if (saved) publicNotesUnreadable = false
         return saved
     }
@@ -266,7 +269,7 @@ object StorageRepository {
         return try {
             val clean = notes.map { sanitizeNote(it, forceSecret = true) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(clean).toByteArray(Charsets.UTF_8))
-            writeAtomically(secretNotesFile(context), encrypted)
+            writeAtomically(context, secretNotesFile(context), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository private notes write failed", e)
             false
@@ -347,7 +350,7 @@ object StorageRepository {
         if (vaultIndexUnreadable) return false
         return try {
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(files).toByteArray(Charsets.UTF_8))
-            writeAtomically(vaultIndexFile(context), encrypted)
+            writeAtomically(context, vaultIndexFile(context), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository vault index write failed", e)
             false
@@ -407,7 +410,7 @@ object StorageRepository {
                 key,
                 gson.toJson(files).toByteArray(Charsets.UTF_8)
             )
-            writeAtomically(vaultIndexFile(context), encrypted)
+            writeAtomically(context, vaultIndexFile(context), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository transfer index write failed", e)
             false
@@ -467,7 +470,7 @@ object StorageRepository {
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase(Locale.ROOT) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(cleanList).toByteArray(Charsets.UTF_8))
-            writeAtomically(target, encrypted)
+            writeAtomically(context, target, encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository folder index write failed", e)
             false
