@@ -18,7 +18,7 @@ data class NoteItem(
     var title: String = "",
     var htmlContent: String = "",
     var plainTextPreview: String = "",
-    var drawingPathsJson: String = "",
+    var drawingPathsJson: String? = null,
     var isPinned: Boolean = false,
     var isTrashed: Boolean = false,
     var trashedAt: Long? = null,
@@ -175,7 +175,8 @@ object StorageRepository {
             } else {
                 list
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository public notes read failed", e)
             publicNotesUnreadable = true
             mutableListOf()
         }
@@ -215,7 +216,8 @@ object StorageRepository {
                 }
             }
             savePublicNotes(context, byId.values.toList())
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository public notes import failed", e)
             false
         }
     }
@@ -251,7 +253,8 @@ object StorageRepository {
             } else {
                 list
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository private notes read failed", e)
             secretNotesUnreadable = true
             mutableListOf()
         }
@@ -264,7 +267,8 @@ object StorageRepository {
             val clean = notes.map { sanitizeNote(it, forceSecret = true) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(clean).toByteArray(Charsets.UTF_8))
             writeAtomically(secretNotesFile(context), encrypted)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository private notes write failed", e)
             false
         }
     }
@@ -331,7 +335,8 @@ object StorageRepository {
             } else {
                 existingBlobs
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository vault index read failed", e)
             vaultIndexUnreadable = true
             mutableListOf()
         }
@@ -343,7 +348,8 @@ object StorageRepository {
         return try {
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(files).toByteArray(Charsets.UTF_8))
             writeAtomically(vaultIndexFile(context), encrypted)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository vault index write failed", e)
             false
         }
     }
@@ -383,7 +389,8 @@ object StorageRepository {
                 }
             }
             list
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository transfer index read failed", e)
             null
         }
     }
@@ -401,7 +408,8 @@ object StorageRepository {
                 gson.toJson(files).toByteArray(Charsets.UTF_8)
             )
             writeAtomically(vaultIndexFile(context), encrypted)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository transfer index write failed", e)
             false
         }
     }
@@ -442,7 +450,8 @@ object StorageRepository {
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase(Locale.ROOT) }
                 .toMutableList()
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository folder index read failed", e)
             unreadableFolderIndexes.add(mediaType)
             mutableListOf("General")
         }
@@ -459,7 +468,8 @@ object StorageRepository {
                 .distinctBy { it.lowercase(Locale.ROOT) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(cleanList).toByteArray(Charsets.UTF_8))
             writeAtomically(target, encrypted)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            CrashReportManager.recordEvent(context, "StorageRepository folder index write failed", e)
             false
         }
     }
