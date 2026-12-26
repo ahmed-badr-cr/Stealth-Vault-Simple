@@ -2,6 +2,13 @@ name: Build Stealth Vault Simple APK
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths-ignore: ['**.md']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -44,6 +51,10 @@ jobs:
           printf '%s' "$VAULT_KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks"
           test -s "$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks"
           echo "VAULT_KEYSTORE_FILE=$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks" >> "$GITHUB_ENV"
+
+      - name: Run JVM Unit Tests
+        run: |
+          if [ -f "./gradlew" ]; then chmod +x ./gradlew && ./gradlew testDebugUnitTest --no-daemon --stacktrace; else gradle testDebugUnitTest --no-daemon --stacktrace; fi
 
       - name: Build Release APK
         env:
