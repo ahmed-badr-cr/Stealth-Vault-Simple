@@ -475,7 +475,13 @@ class VaultTransferService : Service() {
                 check(item.sizeBytes <= 0L || counted.bytesWritten == item.sizeBytes) {
                     "Exported file size does not match the stored size"
                 }
-                if (!created.renameTo(item.originalName)) {
+                val renamed = try {
+                    created.renameTo(item.originalName)
+                } catch (renameError: Exception) {
+                    CrashReportManager.recordEvent(this, "Vault transfer SAF rename failed; using copy fallback", renameError)
+                    false
+                }
+                if (!renamed) {
                     // Some SAF providers cannot rename documents. Copy the completed
                     // temporary document into a newly created final-name document instead.
                     val fallback = destination.createFile(item.mimeType, item.originalName)
