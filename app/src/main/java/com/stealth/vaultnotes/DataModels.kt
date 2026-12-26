@@ -132,7 +132,7 @@ object StorageRepository {
     private fun secretNotesFile(context: Context) = File(context.filesDir, "vault_secret_notes.enc")
     private fun vaultIndexFile(context: Context) = File(context.filesDir, "vault_index.enc")
 
-    private fun sanitizeNote(note: NoteItem, forceSecret: Boolean? = null): NoteItem {
+    internal fun sanitizeNote(note: NoteItem, forceSecret: Boolean? = null): NoteItem {
         return note.copy(
             id = (note.id as String?).takeUnless { it.isNullOrBlank() } ?: UUID.randomUUID().toString(),
             title = (note.title as String?).orEmpty(),

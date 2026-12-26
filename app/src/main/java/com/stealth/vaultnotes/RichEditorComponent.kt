@@ -51,6 +51,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -67,7 +68,7 @@ fun NoteEditorScreen(
     activity: ComponentActivity,
     printContext: Context,
     note: NoteItem,
-    onSave: (NoteItem) -> Unit,
+    onSave: suspend (NoteItem) -> Unit,
     onBack: () -> Unit,
     isPrivateNote: Boolean = false,
     discardIfEmpty: Boolean = false
@@ -216,13 +217,17 @@ fun NoteEditorScreen(
             onBack()
             return
         }
-        try {
-            onSave(buildUpdatedNote())
-            hasBeenPersisted = true
-            Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
-            onBack()
-        } catch (_: Exception) {
-            Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+        scope.launch {
+            try {
+                onSave(buildUpdatedNote())
+                hasBeenPersisted = true
+                Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                onBack()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+            }
         }
     }
 
@@ -321,17 +326,21 @@ fun NoteEditorScreen(
     // Preserve the current note before the activity is paused (for example, when
     // opening a file picker or leaving the app). This is especially important
     // because the vault locks and removes its editor when sent to the background.
+    val hostActivity = context as? ComponentActivity
     val saveDraftOnPause by rememberUpdatedState {
         if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
-            try {
-                onSave(buildUpdatedNote())
-                hasBeenPersisted = true
-            } catch (_: Exception) {
-                Toast.makeText(context, AppLanguage.text(context, "Could not auto-save this note. Reopen it and try saving again.", "تعذّر الحفظ التلقائي لهذه الملاحظة. افتحها مجددًا وحاول الحفظ."), Toast.LENGTH_LONG).show()
+            hostActivity?.lifecycleScope?.launch(NonCancellable) {
+                try {
+                    onSave(buildUpdatedNote())
+                    hasBeenPersisted = true
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, AppLanguage.text(context, "Could not auto-save this note. Reopen it and try saving again.", "تعذّر الحفظ التلقائي لهذه الملاحظة. افتحها مجددًا وحاول الحفظ."), Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
-    val hostActivity = context as? ComponentActivity
     DisposableEffect(hostActivity, note.id) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) saveDraftOnPause()

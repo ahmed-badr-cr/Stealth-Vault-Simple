@@ -347,7 +347,10 @@ fun StealthNotesApp(
                 val list = publicNotes.toMutableList()
                 val idx = list.indexOfFirst { it.id == updated.id }
                 if (idx >= 0) list[idx] = updated else list.add(0, updated)
-                if (StorageRepository.savePublicNotes(context, list)) {
+                val saved = withContext(Dispatchers.IO) {
+                    StorageRepository.savePublicNotes(context, list)
+                }
+                if (saved) {
                     publicNotes = list
                 } else {
                     throw IllegalStateException("Failed to save public note")
