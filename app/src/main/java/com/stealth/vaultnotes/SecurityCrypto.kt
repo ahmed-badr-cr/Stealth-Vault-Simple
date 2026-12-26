@@ -364,10 +364,20 @@ object SecurityCrypto {
                     ?: throw IllegalStateException("Unable to open selected file")
                 val streamedSize = input.use { copyStreamToFile(it, temp) }
                 check(temp.isFile) { "Imported file was not written" }
-                check(queriedSize <= 0L || streamedSize == queriedSize) {
-                    "Imported file size does not match the source file size"
+                if (queriedSize > 0L && streamedSize != queriedSize) {
+                    // SAF providers may expose stale or approximate SIZE metadata.
+                    // The streamed byte count is authoritative for the imported copy.
+                    CrashReportManager.recordEvent(
+                        context,
+                        "Vault import source size metadata differed from streamed byte count"
+                    )
                 }
-                check(temp.renameTo(target)) { "Unable to finalize vault file" }
+                if (!temp.renameTo(target)) {
+                    temp.copyTo(target, overwrite = false)
+                    check(temp.delete() || !temp.exists()) {
+                        "Unable to clean temporary vault import file"
+                    }
+                }
                 val finalSize = streamedSize
                 VaultFileItem(
                     originalName = name,
@@ -385,7 +395,7 @@ object SecurityCrypto {
                 throw e
             }
         } catch (e: Exception) {
-            e.printStackTrace()
+            CrashReportManager.recordEvent(context, "Vault file import failed", e)
             null
         }
     }
