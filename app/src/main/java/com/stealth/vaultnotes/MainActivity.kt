@@ -9,6 +9,7 @@ import android.os.Vibrator
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -65,6 +66,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         CrashReportManager.recordEvent(this, "MainActivity created")
         appLanguageState.value = AppLanguage.getLanguage(this)
         // السماح بلقطات الشاشة في Debug أثناء الاختبار فقط.
@@ -251,7 +253,7 @@ fun StealthNotesApp(
 
         Surface(modifier = Modifier.fillMaxSize(), color = Color(0xFF121212)) {
             Column(
-                modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).imePadding().padding(28.dp),
+                modifier = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().imePadding().verticalScroll(rememberScrollState()).padding(28.dp),
                 verticalArrangement = Arrangement.Center,
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
@@ -378,9 +380,12 @@ fun StealthNotesApp(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = Color(0xFF121212),
         topBar = {
             TopAppBar(
+                modifier = Modifier.statusBarsPadding(),
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1E1E1E)),
                 title = {
                     Text(
@@ -420,6 +425,7 @@ fun StealthNotesApp(
         floatingActionButton = {
             if (!showTrashBin && !StorageRepository.hasPublicNotesReadError()) {
                 FloatingActionButton(
+                    modifier = Modifier.navigationBarsPadding(),
                     containerColor = Color(0xFF69F0AE),
                     contentColor = Color.Black,
                     onClick = {
@@ -437,6 +443,8 @@ fun StealthNotesApp(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .navigationBarsPadding()
+                .imePadding()
                 .padding(horizontal = 14.dp)
         ) {
             Spacer(Modifier.height(10.dp))

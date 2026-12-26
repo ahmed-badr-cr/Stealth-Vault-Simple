@@ -6,6 +6,9 @@ import android.content.Context
 import android.content.BroadcastReceiver
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
@@ -54,6 +57,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -432,9 +436,12 @@ fun SecretVaultScreen(
     }
 
     Scaffold(
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = Color(0xFF0D0D0D),
         topBar = {
             TopAppBar(
+                modifier = Modifier.statusBarsPadding(),
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1A1A1A)),
                 title = {
                     val headerTitle = when {
@@ -598,7 +605,7 @@ fun SecretVaultScreen(
             )
         },
         bottomBar = {
-            NavigationBar(containerColor = Color(0xFF1A1A1A)) {
+            NavigationBar(modifier = Modifier.navigationBarsPadding(), containerColor = Color(0xFF1A1A1A)) {
                 NavigationBarItem(selected = currentTab == 0, onClick = { currentTab = 0 }, icon = { Icon(Icons.Default.PhotoLibrary, null) }, label = { Text(AppLanguage.text(context, "Photos", "الصور")) })
                 NavigationBarItem(selected = currentTab == 1, onClick = { currentTab = 1 }, icon = { Icon(Icons.Default.VideoLibrary, null) }, label = { Text(AppLanguage.text(context, "Videos", "الفيديوهات")) })
                 NavigationBarItem(selected = currentTab == 2, onClick = { currentTab = 2 }, icon = { Icon(Icons.Default.FolderShared, null) }, label = { Text(AppLanguage.text(context, "Documents", "المستندات")) })
@@ -622,7 +629,7 @@ fun SecretVaultScreen(
             }
         }
     ) { padding ->
-        Box(Modifier.fillMaxSize().padding(padding)) {
+        Box(Modifier.fillMaxSize().padding(padding).imePadding()) {
             Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
                 Spacer(Modifier.height(8.dp))
                 OutlinedTextField(
@@ -1583,6 +1590,7 @@ private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targ
 fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose: () -> Unit) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val view = LocalView.current
     var isFullscreenLandscape by remember { mutableStateOf(false) }
     val pagerState = rememberPagerState(initialPage = initialIndex, pageCount = { items.size })
     val currentItem = items.getOrNull(pagerState.currentPage)
@@ -1606,6 +1614,17 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
 
     BackHandler(onBack = { exitViewer() })
+
+    DisposableEffect(Unit) {
+        val window = activity?.window
+        val controller = window?.let { WindowCompat.getInsetsController(it, view) }
+        controller?.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller?.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller?.show(WindowInsetsCompat.Type.systemBars())
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
