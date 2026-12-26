@@ -8,6 +8,11 @@ import android.os.Build
 import android.util.Log
 import java.util.Locale
 
+internal fun normalizeLanguageCode(raw: String?): String {
+    val languageCode = raw?.trim()?.replace('_', '-')?.substringBefore('-')
+    return if (languageCode.equals("ar", ignoreCase = true)) "ar" else "en"
+}
+
 /**
  * Stores the user's in-app language and applies its locale before Activity creation.
  * On first launch, the device language is used (Arabic when the device language is Arabic,
@@ -31,11 +36,7 @@ object AppLanguage {
 
         // minSdk is 26, so Configuration.locales is available on every supported device.
         val deviceLocale = context.resources.configuration.locales[0] ?: Locale.getDefault()
-        val detectedLanguage = if (deviceLocale.language.equals(ARABIC, ignoreCase = true)) {
-            ARABIC
-        } else {
-            ENGLISH
-        }
+        val detectedLanguage = normalizeLanguageCode(deviceLocale.language)
 
         // Persist the first-run detection so later device-language changes do not
         // override the user's established in-app language.
