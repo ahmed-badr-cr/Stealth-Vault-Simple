@@ -362,6 +362,8 @@ fun NoteEditorScreen(
         containerColor = Color(0xFF121212),
         topBar = {
             TopAppBar(
+                modifier = Modifier.statusBarsPadding(),
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color(0xFF1E1E1E)),
                 title = {
                     TextField(
@@ -438,6 +440,7 @@ fun NoteEditorScreen(
                     .fillMaxWidth()
                     .background(Color(0xFF1E1E1E))
                     .navigationBarsPadding()
+                    .imePadding()
             ) {
                 // لوحة اختيار الألوان للنص أو قلم التمييز (Highlight)
                 if (showColorPickerForText || showHighlightPicker) {
