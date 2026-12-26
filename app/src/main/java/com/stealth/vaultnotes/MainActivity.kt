@@ -1,11 +1,7 @@
 package com.stealth.vaultnotes
 
-import android.Manifest
 import android.content.Context
-import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -57,7 +53,7 @@ class MainActivity : ComponentActivity() {
     private var panicSensor: PanicSensor? = null
     private val isVaultOpenState = mutableStateOf(false)
     private val appLanguageState = mutableStateOf(AppLanguage.ARABIC)
-    private val pendingOpenNoteId = mutableStateOf<String?>(null)
+    private var pendingLauncherAliasUpdate = false
     @Volatile private var isVaultPickerActive = false
     @Volatile private var isVaultUnlockInProgress = false
 
@@ -69,17 +65,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CrashReportManager.recordEvent(this, "MainActivity created")
-        if (CrashReportManager.consumePendingReportNotice(this)) {
-            Toast.makeText(
-                this,
-                AppLanguage.text(
-                    this,
-                    "A crash report was saved. Open Crash reports to view or export it.",
-                    "تم حفظ تقرير عطل. افتح تقارير الأعطال لعرضه أو تصديره."
-                ),
-                Toast.LENGTH_LONG
-            ).show()
-        }
         appLanguageState.value = AppLanguage.getLanguage(this)
         // السماح بلقطات الشاشة في Debug أثناء الاختبار فقط.
         // تظل الحماية مفعّلة تلقائيًا في Release لمنع لقطات الشاشة ومعاينة التطبيقات الحديثة.
@@ -91,7 +76,6 @@ class MainActivity : ComponentActivity() {
         }
         // A recreated activity starts locked; never retain a cached vault key across recreation.
         SecurityCrypto.lockVaultSession(this)
-        pendingOpenNoteId.value = intent?.getStringExtra("openNoteId")
 
         panicSensor = PanicSensor(this) {
             if (isVaultOpenState.value) {
@@ -113,7 +97,10 @@ class MainActivity : ComponentActivity() {
                 MaterialTheme(colorScheme = darkColorScheme()) {
                     StealthNotesApp(
                     activity = this@MainActivity,
-                    onLanguageChanged = { language -> appLanguageState.value = language },
+                    onLanguageChanged = { language ->
+                        appLanguageState.value = language
+                        pendingLauncherAliasUpdate = true
+                    },
                     printContext = originalBaseContext ?: this@MainActivity,
                     isVaultOpen = isVaultOpenState.value,
                     onVaultStateChange = { open ->
@@ -123,20 +110,10 @@ class MainActivity : ComponentActivity() {
                     onVaultPickerStateChange = { isVaultPickerActive = it },
                     onVaultUnlockProgressChange = { isVaultUnlockInProgress = it },
                     isVaultUnlockProgressActive = { isVaultUnlockInProgress },
-                    openNoteId = pendingOpenNoteId.value,
-                    onOpenNoteHandled = { handledId ->
-                        if (pendingOpenNoteId.value == handledId) pendingOpenNoteId.value = null
-                    }
                     )
                 }
             }
         }
-    }
-
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        pendingOpenNoteId.value = intent.getStringExtra("openNoteId")
     }
 
     private fun triggerSubtleVibration() {
@@ -161,11 +138,6 @@ class MainActivity : ComponentActivity() {
         panicSensor?.stop()
     }
 
-    override fun onUserLeaveHint() {
-        // Lock in onStop, after editor lifecycle observers have had a chance to save drafts.
-        super.onUserLeaveHint()
-    }
-
     override fun onStop() {
         if ((isVaultOpenState.value || isVaultUnlockInProgress) && !isChangingConfigurations && !isVaultPickerActive) {
             SecurityCrypto.lockVaultSession(this)
@@ -178,7 +150,10 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) {
             CrashReportManager.markAppBackgrounded(this)
         }
-        AppLanguage.updateLauncherAlias(this, AppLanguage.getLanguage(this))
+        if (pendingLauncherAliasUpdate) {
+            AppLanguage.updateLauncherAlias(this, AppLanguage.getLanguage(this))
+            pendingLauncherAliasUpdate = false
+        }
         super.onStop()
     }
 
@@ -201,8 +176,7 @@ fun StealthNotesApp(
     onVaultPickerStateChange: (Boolean) -> Unit,
     onVaultUnlockProgressChange: (Boolean) -> Unit,
     isVaultUnlockProgressActive: () -> Boolean,
-    openNoteId: String?,
-    onOpenNoteHandled: (String) -> Unit
+
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -218,49 +192,6 @@ fun StealthNotesApp(
     var newNoteId by remember { mutableStateOf<String?>(null) }
     var showLanguageDialog by remember { mutableStateOf(false) }
     var selectedLanguage by remember { mutableStateOf(AppLanguage.getLanguage(context)) }
-    var showCrashReportsDialog by remember { mutableStateOf(false) }
-    var crashReportText by remember { mutableStateOf("") }
-
-    LaunchedEffect(openNoteId, publicNotes, activeNoteForEdit, isVaultOpen, isFirstRun) {
-        val requestedId = openNoteId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
-        if (isFirstRun || isVaultOpen || activeNoteForEdit != null) return@LaunchedEffect
-        if (StorageRepository.hasPublicNotesReadError()) return@LaunchedEffect
-        val requestedNote = publicNotes.firstOrNull { it.id == requestedId && !it.isTrashed }
-        if (requestedNote != null) {
-            showTrashBin = false
-            searchQuery = ""
-            activeNoteForEdit = requestedNote
-            onOpenNoteHandled(requestedId)
-        } else {
-            Toast.makeText(context, AppLanguage.text(context, "This reminder note is no longer available.", "تعذّر العثور على الملاحظة المرتبطة بهذا التذكير."), Toast.LENGTH_LONG).show()
-            onOpenNoteHandled(requestedId)
-        }
-    }
-
-    var pendingReminder by remember { mutableStateOf<Pair<NoteItem, Long>?>(null) }
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission()
-    ) { granted ->
-        val pending = pendingReminder
-        pendingReminder = null
-        if (pending != null) {
-            // Keep the alarm scheduled even if notification permission is denied;
-            // Android will suppress the notification until the user enables it.
-            ReminderReceiver.scheduleReminder(context, pending.first, pending.second)
-            val message = if (granted) {
-                AppLanguage.text(context, "Note reminder scheduled ⏰", "تم ضبط تذكير الملاحظة ⏰")
-            } else {
-                AppLanguage.text(
-                    context,
-                    "Reminder time saved, but notifications are disabled. Enable them in Settings.",
-                    "تم حفظ وقت التذكير، لكن الإشعارات غير مفعّلة. فعّلها من الإعدادات."
-                )
-            }
-            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-        } else if (!granted) {
-            Toast.makeText(context, AppLanguage.text(context, "Notifications are disabled. Enable them in Settings to receive reminders.", "الإشعارات معطّلة. فعّلها من الإعدادات لاستقبال التذكيرات."), Toast.LENGTH_LONG).show()
-        }
-    }
 
     // تصدير النوتس العادية في ملف واحد
     val exportLauncher = rememberLauncherForActivityResult(
@@ -302,52 +233,11 @@ fun StealthNotesApp(
                     }
                 }
                 if (importedOk) {
-                    val previousNotes = publicNotes
-                    val refreshedNotes = StorageRepository.loadPublicNotes(context)
-                    previousNotes.forEach { previous ->
-                        val current = refreshedNotes.firstOrNull { it.id == previous.id }
-                        if (current?.reminderTime != previous.reminderTime || current?.isTrashed != previous.isTrashed) {
-                            ReminderReceiver.cancelReminder(context, previous.id)
-                        }
-                    }
-                    refreshedNotes.filter {
-                        !it.isTrashed && it.reminderTime != null && it.reminderTime!! > System.currentTimeMillis()
-                    }.forEach { note ->
-                        ReminderReceiver.scheduleReminder(context, note, note.reminderTime!!)
-                    }
                     publicNotes = refreshedNotes
                     Toast.makeText(context, AppLanguage.text(context, "Notes imported successfully ✅", "تم استيراد الملاحظات بنجاح ✅"), Toast.LENGTH_SHORT).show()
                 } else {
                     Toast.makeText(context, AppLanguage.text(context, "Invalid backup file.", "ملف النسخة الاحتياطية غير صالح."), Toast.LENGTH_SHORT).show()
                 }
-            }
-        }
-    }
-
-    val crashReportExportLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("text/plain")
-    ) { uri: Uri? ->
-        uri?.let { destination ->
-            scope.launch {
-                val report = withContext(Dispatchers.IO) {
-                    CrashReportManager.getLatestReportText(context)
-                }
-                val saved = withContext(Dispatchers.IO) {
-                    try {
-                        val output = context.contentResolver.openOutputStream(destination)
-                            ?: return@withContext false
-                        output.use { it.write(report.toByteArray(Charsets.UTF_8)) }
-                        true
-                    } catch (_: Exception) {
-                        false
-                    }
-                }
-                Toast.makeText(
-                    context,
-                    if (saved) AppLanguage.text(context, "Crash report exported.", "تم تصدير تقرير العطل.")
-                    else AppLanguage.text(context, "Could not export crash report.", "تعذّر تصدير تقرير العطل."),
-                    Toast.LENGTH_LONG
-                ).show()
             }
         }
     }
@@ -458,29 +348,12 @@ fun StealthNotesApp(
                 if (idx >= 0) list[idx] = updated else list.add(0, updated)
                 if (StorageRepository.savePublicNotes(context, list)) {
                     publicNotes = list
-                    val reminderAt = updated.reminderTime
-                    if (!updated.isTrashed && reminderAt != null && reminderAt > System.currentTimeMillis()) {
-                        ReminderReceiver.scheduleReminder(context, updated, reminderAt)
-                    } else {
-                        ReminderReceiver.cancelReminder(context, updated.id)
-                    }
                 } else {
                     throw IllegalStateException("Failed to save public note")
                 }
             },
             onBack = { activeNoteForEdit = null; newNoteId = null },
             discardIfEmpty = note.id == newNoteId,
-            onScheduleReminder = { reminderNote, timeMillis ->
-                if (Build.VERSION.SDK_INT >= 33 &&
-                    context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-                ) {
-                    pendingReminder = reminderNote to timeMillis
-                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else {
-                    ReminderReceiver.scheduleReminder(context, reminderNote, timeMillis)
-                    Toast.makeText(context, AppLanguage.text(context, "Note reminder scheduled ⏰", "تم ضبط تذكير الملاحظة ⏰"), Toast.LENGTH_SHORT).show()
-                }
-            }
         )
         return
     }
@@ -513,16 +386,6 @@ fun StealthNotesApp(
                     )
                 },
                 actions = {
-                    IconButton(onClick = {
-                        crashReportText = CrashReportManager.getLatestReportText(context)
-                        showCrashReportsDialog = true
-                    }) {
-                        Icon(
-                            Icons.Default.BugReport,
-                            contentDescription = AppLanguage.text(context, "Crash reports", "تقارير الأعطال"),
-                            tint = Color.White
-                        )
-                    }
                     IconButton(onClick = {
                         selectedLanguage = AppLanguage.getLanguage(context)
                         showLanguageDialog = true
@@ -617,11 +480,7 @@ fun StealthNotesApp(
                                     onVaultUnlockProgressChange(false)
                                     Toast.makeText(
                                         context,
-                                        AppLanguage.text(
-                                            context,
-                                            "A background file transfer is still running. Please wait until it finishes before reopening the vault.",
-                                            "ما زالت عملية نقل ملفات تعمل في الخلفية. انتظر حتى تنتهي قبل فتح الخزنة مرة أخرى."
-                                        ),
+AppLanguage.text(context, "Unable to complete action right now.", "تعذّر تنفيذ الإجراء الآن."),
                                         Toast.LENGTH_LONG
                                     ).show()
                                     focusManager.clearFocus()
@@ -640,11 +499,7 @@ fun StealthNotesApp(
                                         if (recovery.isFailure && isVaultUnlockProgressActive() && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                                             Toast.makeText(
                                                 context,
-                                                AppLanguage.text(
-                                                    context,
-                                                    "The vault could not safely recover an interrupted file transfer. Your stored files were not intentionally removed.",
-                                                    "تعذّر استرداد عملية نقل ملفات متوقفة بأمان. لم يتم حذف الملفات المخزنة عمدًا."
-                                                ),
+AppLanguage.text(context, "Unable to complete action right now.", "تعذّر تنفيذ الإجراء الآن."),
                                                 Toast.LENGTH_LONG
                                             ).show()
                                             focusManager.clearFocus()
@@ -655,7 +510,7 @@ fun StealthNotesApp(
                                     if (verification.second != null) {
                                         Toast.makeText(
                                             context,
-                                            AppLanguage.text(context, "Unable to unlock the vault. Existing encrypted data has been preserved.", "تعذّر فتح الخزنة. تم الحفاظ على البيانات المشفّرة الحالية."),
+AppLanguage.text(context, "Unable to complete action right now.", "تعذّر تنفيذ الإجراء الآن."),
                                             Toast.LENGTH_LONG
                                         ).show()
                                     }
@@ -711,7 +566,6 @@ fun StealthNotesApp(
                                         if (StorageRepository.savePublicNotes(context, updated)) {
                                             publicNotes = updated
                                             if (movingToTrash) {
-                                                ReminderReceiver.cancelReminder(context, note.id)
                                                 Toast.makeText(context, AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"), Toast.LENGTH_SHORT).show()
                                             } else {
                                                 Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
@@ -778,7 +632,6 @@ fun StealthNotesApp(
                                     IconButton(onClick = {
                                         val updated = publicNotes.filterNot { it.id == note.id }.toMutableList()
                                         if (StorageRepository.savePublicNotes(context, updated)) {
-                                            ReminderReceiver.cancelReminder(context, note.id)
                                             publicNotes = updated
                                         }
                                     }) {
@@ -799,7 +652,7 @@ fun StealthNotesApp(
             containerColor = Color(0xFF1E1E1E),
             title = {
                 Text(
-                    if (AppLanguage.getLanguage(context) == AppLanguage.ARABIC) AppLanguage.text(context, "لغة التطبيق", "لغة التطبيق") else AppLanguage.text(context, "App language", AppLanguage.text(context, "لغة التطبيق", "لغة التطبيق")),
+                    AppLanguage.text(context, "App language", "لغة التطبيق"),
                     color = Color.White
                 )
             },
@@ -843,65 +696,6 @@ fun StealthNotesApp(
         )
     }
 
-    if (showCrashReportsDialog) {
-        AlertDialog(
-            onDismissRequest = { showCrashReportsDialog = false },
-            containerColor = Color(0xFF1E1E1E),
-            title = {
-                Text(
-                    AppLanguage.text(context, "Crash reports", "تقارير الأعطال"),
-                    color = Color.White
-                )
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        AppLanguage.text(
-                            context,
-                            "Reports are stored locally. On Android 10 and newer, copies are saved automatically in Downloads/Stealth Vault Crash Reports.",
-                            "التقارير تُحفظ على الهاتف فقط. في أندرويد 10 أو أحدث تُحفظ نسخة تلقائيًا في التنزيلات / Stealth Vault Crash Reports."
-                        ),
-                        color = Color.LightGray,
-                        fontSize = 12.sp
-                    )
-                    if (crashReportText.isBlank()) {
-                        Text(
-                            AppLanguage.text(context, "No crash reports are available yet.", "لا توجد تقارير أعطال حتى الآن."),
-                            color = Color.White
-                        )
-                    } else {
-                        Text(
-                            crashReportText,
-                            color = Color.LightGray,
-                            fontSize = 11.sp,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(max = 300.dp)
-                                .verticalScroll(rememberScrollState())
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    enabled = crashReportText.isNotBlank(),
-                    onClick = {
-                        crashReportExportLauncher.launch(
-                            CrashReportManager.getLatestReportFileName(context)
-                        )
-                    }
-                ) {
-                    Text(AppLanguage.text(context, "Export TXT", "تصدير TXT"))
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCrashReportsDialog = false }) {
-                    Text(AppLanguage.text(context, "Close", "إغلاق"), color = Color.Gray)
-                }
-            }
-        )
-    }
-
     if (showEmptyPublicTrashDialog) {
         AlertDialog(
             onDismissRequest = { showEmptyPublicTrashDialog = false },
@@ -915,7 +709,6 @@ fun StealthNotesApp(
                         val trashed = publicNotes.filter { it.isTrashed }
                         val active = publicNotes.filterNot { it.isTrashed }.toMutableList()
                         if (StorageRepository.savePublicNotes(context, active)) {
-                            trashed.forEach { ReminderReceiver.cancelReminder(context, it.id) }
                             publicNotes = active
                         }
                         showEmptyPublicTrashDialog = false
