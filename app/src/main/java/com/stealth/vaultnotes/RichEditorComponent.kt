@@ -2,8 +2,6 @@ package com.stealth.vaultnotes
 
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
-import android.app.DatePickerDialog
-import android.app.TimePickerDialog
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -22,12 +20,9 @@ import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -45,21 +40,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import kotlinx.coroutines.CancellationException
@@ -68,14 +57,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
-
-data class SerializableStroke(val points: List<Pair<Float, Float>>, val colorHex: Long)
 
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -86,43 +69,28 @@ fun NoteEditorScreen(
     note: NoteItem,
     onSave: (NoteItem) -> Unit,
     onBack: () -> Unit,
-    onScheduleReminder: (NoteItem, Long) -> Unit,
-    allowReminders: Boolean = true,
+    isPrivateNote: Boolean = false,
     discardIfEmpty: Boolean = false
 ) {
     val context = LocalContext.current
-    val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var htmlContent by remember(note.id) { mutableStateOf(note.htmlContent) }
     var plainText by remember(note.id) { mutableStateOf(note.plainTextPreview) }
     var isPinned by remember(note.id) { mutableStateOf(note.isPinned) }
-    var reminderTime by remember(note.id) { mutableStateOf(note.reminderTime) }
     var fontSizeLevel by remember(note.id) { mutableIntStateOf(3) } // 1 (min) to 7 (max)
-    var isDrawingMode by remember(note.id) { mutableStateOf(false) }
-    var selectedPenColor by remember(note.id) { mutableLongStateOf(0xFF69F0AE) }
     var showColorPickerForText by remember(note.id) { mutableStateOf(false) }
     var showHighlightPicker by remember(note.id) { mutableStateOf(false) }
     var showImageSourceDialog by remember(note.id) { mutableStateOf(false) }
-    var showReminderDialog by remember(note.id) { mutableStateOf(false) }
     var showPrivatePdfWarning by remember(note.id) { mutableStateOf(false) }
     var textDirection by remember(note.id) { mutableStateOf(if (note.textDirection == "ltr") "ltr" else "rtl") }
     var alignState by remember(note.id) { mutableIntStateOf(if (note.textDirection == "ltr") 2 else 0) } // 0: Right, 1: Center, 2: Left
+    var isBoldActive by remember(note.id) { mutableStateOf(false) }
+    var isItalicActive by remember(note.id) { mutableStateOf(false) }
+    var isUnderlineActive by remember(note.id) { mutableStateOf(false) }
+    var isBulletListActive by remember(note.id) { mutableStateOf(false) }
 
-    val gson = remember { Gson() }
-    val strokes = remember(note.id) {
-        val initial: List<SerializableStroke> = try {
-            if (note.drawingPathsJson.isNotBlank()) {
-                val type = object : TypeToken<List<SerializableStroke>>() {}.type
-                gson.fromJson(note.drawingPathsJson, type) ?: emptyList()
-            } else emptyList()
-        } catch (_: Exception) {
-            emptyList()
-        }
-        mutableStateListOf(*initial.toTypedArray())
-    }
-    var currentStrokePoints by remember { mutableStateOf<List<Pair<Float, Float>>>(emptyList()) }
     var hasBeenPersisted by remember(note.id) { mutableStateOf(!discardIfEmpty) }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -218,12 +186,11 @@ fun NoteEditorScreen(
     }
 
     fun buildUpdatedNote(): NoteItem = note.copy(
-        title = title.ifBlank { "Untitled note" },
+        title = title.ifBlank { AppLanguage.text(context, "Untitled note", "ملاحظة بلا عنوان") },
         htmlContent = latestHtml.get(),
         plainTextPreview = latestPlainText.get(),
-        drawingPathsJson = gson.toJson(strokes.toList()),
+        drawingPathsJson = note.drawingPathsJson,
         isPinned = isPinned,
-        reminderTime = reminderTime,
         textDirection = textDirection,
         updatedAt = System.currentTimeMillis()
     )
@@ -241,9 +208,7 @@ fun NoteEditorScreen(
         return title.isNotBlank() ||
             plainText.isNotBlank() ||
             htmlText.isNotBlank() ||
-            hasEmbeddedContent ||
-            strokes.isNotEmpty() ||
-            currentStrokePoints.isNotEmpty()
+            hasEmbeddedContent
     }
 
     fun persistAndExit() {
@@ -268,7 +233,7 @@ fun NoteEditorScreen(
             return
         }
         editorView.evaluateJavascript(
-            "(function(){ var e=document.getElementById('editor'); if(e){ notifyEditorChanged(); } return true; })();"
+            "(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();"
         ) {
             persistAndExit()
         }
@@ -290,7 +255,7 @@ fun NoteEditorScreen(
         editorView.evaluateJavascript(
             """
             (function() {
-                if (typeof notifyEditorChanged === 'function') notifyEditorChanged();
+                if (typeof flushEditorChanges === 'function') flushEditorChanges();
                 var style = document.getElementById('pdf-print-style');
                 if (!style) {
                     style = document.createElement('style');
@@ -343,13 +308,7 @@ fun NoteEditorScreen(
     }
 
     // Save the note automatically when the device back button is pressed.
-    BackHandler {
-        if (isDrawingMode) {
-            isDrawingMode = false
-        } else {
-            saveAndExit()
-        }
-    }
+    BackHandler { saveAndExit() }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -418,10 +377,10 @@ fun NoteEditorScreen(
                 },
                 actions = {
                     // التراجع والحفظ يظلان ظاهرين دائمًا بجوار عنوان الملاحظة.
-                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('undo'); notifyEditorChanged();", null) }) {
+                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('undo'); notifyEditorChanged(); syncFormattingState();", null) }) {
                         Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = AppLanguage.text(context, "Undo", "تراجع"), tint = Color.White)
                     }
-                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('redo'); notifyEditorChanged();", null) }) {
+                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('redo'); notifyEditorChanged(); syncFormattingState();", null) }) {
                         Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = AppLanguage.text(context, "Redo", "إعادة"), tint = Color.White)
                     }
                     IconButton(onClick = { saveAndExit() }) {
@@ -449,18 +408,6 @@ fun NoteEditorScreen(
                                     showNoteOptions = false
                                 }
                             )
-                            if (allowReminders) {
-                                DropdownMenuItem(
-                                    text = { Text(AppLanguage.text(context, "Reminder", "التنبيه")) },
-                                    leadingIcon = {
-                                        Icon(Icons.Default.NotificationsActive, contentDescription = null, tint = if (reminderTime != null && reminderTime!! > System.currentTimeMillis()) Color(0xFF69F0AE) else Color(0xFF80CBC4))
-                                    },
-                                    onClick = {
-                                        showNoteOptions = false
-                                        showReminderDialog = true
-                                    }
-                                )
-                            }
                             DropdownMenuItem(
                                 text = { Text(AppLanguage.text(context, "Export as PDF", "تصدير PDF")) },
                                 leadingIcon = {
@@ -468,7 +415,7 @@ fun NoteEditorScreen(
                                 },
                                 onClick = {
                                     showNoteOptions = false
-                                    if (allowReminders) launchPdfExport() else showPrivatePdfWarning = true
+                                    if (isPrivateNote) showPrivatePdfWarning = true else launchPdfExport()
                                 }
                             )
                         }
@@ -483,50 +430,6 @@ fun NoteEditorScreen(
                     .background(Color(0xFF1E1E1E))
                     .navigationBarsPadding()
             ) {
-                // شريط ألوان القلم في وضع الرسم الحر
-                if (isDrawingMode) {
-                    val penColors = listOf(
-                        0xFF69F0AE,
-                        0xFFFF5252,
-                        0xFFFFD740,
-                        0xFF40C4FF,
-                        0xFFE040FB,
-                        0xFFFFFFFF
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(AppLanguage.text(context, "Pen:", "القلم:"), color = Color.LightGray, fontSize = 12.sp)
-                            penColors.forEach { hexLong ->
-                                val isSelected = selectedPenColor == hexLong
-                                Box(
-                                    modifier = Modifier
-                                        .size(if (isSelected) 28.dp else 22.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(hexLong))
-                                        .border(if (isSelected) 2.dp else 1.dp, if (isSelected) Color.White else Color.Gray, CircleShape)
-                                        .clickable { selectedPenColor = hexLong }
-                                )
-                            }
-                        }
-                        Row {
-                            if (strokes.isNotEmpty()) {
-                                TextButton(onClick = { strokes.removeLastOrNull() }) {
-                                    Text(AppLanguage.text(context, "Undo Stroke", "التراجع عن آخر خط"), color = Color(0xFFFFAB40), fontSize = 12.sp)
-                                }
-                                TextButton(onClick = { strokes.clear() }) {
-                                    Text(AppLanguage.text(context, "Clear All", "مسح الكل"), color = Color(0xFFFF5252), fontSize = 12.sp)
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // لوحة اختيار الألوان للنص أو قلم التمييز (Highlight)
                 if (showColorPickerForText || showHighlightPicker) {
                     val textPalette = listOf(
@@ -568,10 +471,10 @@ fun NoteEditorScreen(
                                     .border(1.dp, Color.Gray, CircleShape)
                                     .clickable {
                                         if (showColorPickerForText) {
-                                            webViewRef?.evaluateJavascript("document.execCommand('foreColor', false, '$hex'); notifyEditorChanged();", null)
+                                            webViewRef?.evaluateJavascript("document.execCommand('foreColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
                                             showColorPickerForText = false
                                         } else {
-                                            webViewRef?.evaluateJavascript("document.execCommand('hiliteColor', false, '$hex'); notifyEditorChanged();", null)
+                                            webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "document.execCommand('hiliteColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
                                             showHighlightPicker = false
                                         }
                                     },
@@ -596,22 +499,6 @@ fun NoteEditorScreen(
                     // 1. أيقونة الصورة (من المعرض أو التقاط بالكاميرا)
                     IconButton(onClick = { showImageSourceDialog = true }) {
                         Icon(Icons.Default.Image, contentDescription = AppLanguage.text(context, "Insert image", "إدراج صورة"), tint = Color.White)
-                    }
-
-                    // 2. أيقونة الخط المنحني (الرسم اليدوي الحر)
-                    IconButton(onClick = {
-                        isDrawingMode = !isDrawingMode
-                        if (isDrawingMode) {
-                            focusManager.clearFocus()
-                            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                            webViewRef?.let { imm?.hideSoftInputFromWindow(it.windowToken, 0) }
-                        }
-                    }) {
-                        Icon(
-                            Icons.Default.Gesture,
-                            contentDescription = AppLanguage.text(context, "Draw", "رسم"),
-                            tint = if (isDrawingMode) Color(0xFF69F0AE) else Color.White
-                        )
                     }
 
                     // 3. أيقونة مربع الاختيار (قائمة المهام / Checklist)
@@ -639,14 +526,15 @@ fun NoteEditorScreen(
 
                     // 6. أيقونة A+ (تكبير حجم الخط)
                     TextButton(
+                        enabled = fontSizeLevel < 7,
                         onClick = {
                             if (fontSizeLevel < 7) {
                                 fontSizeLevel++
-                                webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged();", null)
+                                webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged(); syncFormattingState();", null)
                             }
                         }
                     ) {
-                        Text("A+", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
+                        Text("A+", color = if (fontSizeLevel >= 7) Color.DarkGray else Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
 
                     // 7. أيقونة A- (تصغير حجم الخط - غير مفعلة في أصغر حجم)
@@ -669,39 +557,39 @@ fun NoteEditorScreen(
                     }
 
                     // 8. أيقونة B (Bold / عريض)
-                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('bold'); notifyEditorChanged();", null) }) {
-                        Text("B", color = Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
+                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('bold'); notifyEditorChanged(); syncFormattingState();", null) }) {
+                        Text("B", color = if (isBoldActive) Color(0xFF69F0AE) else Color.White, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                     }
 
                     // 9. أيقونة I (Italic / مائل)
-                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('italic'); notifyEditorChanged();", null) }) {
-                        Text("I", color = Color.White, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('italic'); notifyEditorChanged(); syncFormattingState();", null) }) {
+                        Text("I", color = if (isItalicActive) Color(0xFF69F0AE) else Color.White, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     }
 
                     // 10. أيقونة U (Underline / تسطير)
-                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('underline'); notifyEditorChanged();", null) }) {
-                        Text("U", color = Color.White, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp)
+                    TextButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('underline'); notifyEditorChanged(); syncFormattingState();", null) }) {
+                        Text("U", color = if (isUnderlineActive) Color(0xFF69F0AE) else Color.White, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                     }
 
                     // 11. أيقونة القائمة النقطية (Bullet List)
-                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('insertUnorderedList'); notifyEditorChanged();", null) }) {
-                        Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = AppLanguage.text(context, "Bulleted list", "قائمة نقطية"), tint = Color.White)
+                    IconButton(onClick = { webViewRef?.evaluateJavascript("document.execCommand('insertUnorderedList'); notifyEditorChanged(); syncFormattingState();", null) }) {
+                        Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = AppLanguage.text(context, "Bulleted list", "قائمة نقطية"), tint = if (isBulletListActive) Color(0xFF69F0AE) else Color.White)
                     }
 
                     // 12. اتجاه النص والمحاذاة (Alignment: يمين / وسط / يسار)
-                    TextButton(onClick = {
+                    TextButton(modifier = Modifier.semantics { contentDescription = AppLanguage.text(context, "Right-to-left text direction", "اتجاه النص من اليمين إلى اليسار") }, onClick = {
                         textDirection = "rtl"
                         alignState = 0
                         webViewRef?.evaluateJavascript("setTextDirection('rtl');", null)
                     }) {
-                        Text(AppLanguage.text(context, "RTL", "من اليمين لليسار"), color = if (textDirection == "rtl") Color(0xFF69F0AE) else Color.White, fontWeight = FontWeight.Bold)
+                        Text("RTL", color = if (textDirection == "rtl") Color(0xFF69F0AE) else Color.White, fontWeight = FontWeight.Bold)
                     }
-                    TextButton(onClick = {
+                    TextButton(modifier = Modifier.semantics { contentDescription = AppLanguage.text(context, "Left-to-right text direction", "اتجاه النص من اليسار إلى اليمين") }, onClick = {
                         textDirection = "ltr"
                         alignState = 2
                         webViewRef?.evaluateJavascript("setTextDirection('ltr');", null)
                     }) {
-                        Text(AppLanguage.text(context, "LTR", "من اليسار لليمين"), color = if (textDirection == "ltr") Color(0xFF69F0AE) else Color.White, fontWeight = FontWeight.Bold)
+                        Text("LTR", color = if (textDirection == "ltr") Color(0xFF69F0AE) else Color.White, fontWeight = FontWeight.Bold)
                     }
 
                     IconButton(onClick = {
@@ -711,14 +599,14 @@ fun NoteEditorScreen(
                             1 -> "justifyCenter"
                             else -> "justifyLeft"
                         }
-                        webViewRef?.evaluateJavascript("document.execCommand('$cmd'); notifyEditorChanged();", null)
+                        webViewRef?.evaluateJavascript("document.execCommand('$cmd'); notifyEditorChanged(); syncFormattingState();", null)
                     }) {
                         val icon = when (alignState) {
                             0 -> Icons.AutoMirrored.Filled.FormatAlignRight
                             1 -> Icons.Default.FormatAlignCenter
                             else -> Icons.AutoMirrored.Filled.FormatAlignLeft
                         }
-                        Icon(icon, contentDescription = AppLanguage.text(context, "Alignment", "المحاذاة"), tint = Color.White)
+                        Icon(icon, contentDescription = AppLanguage.text(context, "Alignment", "المحاذاة"), tint = if (alignState != 2) Color(0xFF69F0AE) else Color.White)
                     }
                 }
 
@@ -774,6 +662,18 @@ fun NoteEditorScreen(
                                 Handler(Looper.getMainLooper()).post {
                                     htmlContent = html
                                     plainText = text
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, bulletList: Boolean, align: String, fontSize: Int) {
+                                Handler(Looper.getMainLooper()).post {
+                                    isBoldActive = bold
+                                    isItalicActive = italic
+                                    isUnderlineActive = underline
+                                    isBulletListActive = bulletList
+                                    alignState = when (align) { "right" -> 0; "center" -> 1; else -> 2 }
+                                    fontSizeLevel = fontSize.coerceIn(1, 7)
                                 }
                             }
 
@@ -940,17 +840,40 @@ fun NoteEditorScreen(
                                     return copy.innerHTML;
                                 }
 
-                                function notifyEditorChanged() {
-                                    AndroidBridge.onContentChanged(
-                                        serializeEditorHtml(),
-                                        editor.innerText || editor.textContent || ""
+                                let editorChangeTimer = null;
+                                function notifyEditorChanged(debounce) {
+                                    if (debounce) {
+                                        if (editorChangeTimer !== null) clearTimeout(editorChangeTimer);
+                                        editorChangeTimer = setTimeout(function() { notifyEditorChanged(false); }, 180);
+                                        return;
+                                    }
+                                    if (editorChangeTimer !== null) { clearTimeout(editorChangeTimer); editorChangeTimer = null; }
+                                    AndroidBridge.onContentChanged(serializeEditorHtml(), editor.innerText || editor.textContent || "");
+                                }
+                                function flushEditorChanges() { notifyEditorChanged(false); }
+                                function syncFormattingState() {
+                                    const fontSize = parseInt(document.queryCommandValue('fontSize'), 10);
+                                    let align = 'left';
+                                    if (document.queryCommandState('justifyCenter')) align = 'center';
+                                    else if (document.queryCommandState('justifyRight')) align = 'right';
+                                    else if (document.queryCommandState('justifyLeft')) align = 'left';
+                                    AndroidBridge.onFormattingStateChanged(
+                                        document.queryCommandState('bold'), document.queryCommandState('italic'),
+                                        document.queryCommandState('underline'), document.queryCommandState('insertUnorderedList'),
+                                        align, Number.isNaN(fontSize) ? 3 : fontSize
                                     );
                                 }
+                                let formattingSyncTimer = null;
+                                document.addEventListener('selectionchange', function() {
+                                    if (formattingSyncTimer !== null) clearTimeout(formattingSyncTimer);
+                                    formattingSyncTimer = setTimeout(function() { formattingSyncTimer = null; syncFormattingState(); }, 80);
+                                });
 
                                 function setTextDirection(direction) {
                                     editor.setAttribute("dir", direction);
                                     editor.style.direction = direction;
                                     notifyEditorChanged();
+                                    syncFormattingState();
                                 }
 
                                 function getCurrentTodoLabel() {
@@ -1099,9 +1022,10 @@ fun NoteEditorScreen(
                                 }
 
                                 normalizeTodoTasks();
+                                syncFormattingState();
 
                                 editor.addEventListener("input", function() {
-                                    notifyEditorChanged();
+                                    notifyEditorChanged(true);
                                 });
 
                                 editor.addEventListener("change", function(event) {
@@ -1143,11 +1067,30 @@ fun NoteEditorScreen(
                                 });
 
                                 document.addEventListener("click", function(event) {
-                                    if (event.target && event.target.closest("input[type='checkbox']")) return;
+                                    const target = event.target;
+                                    if (!target || editor.contains(target)) return;
+                                    if (target.closest && target.closest("input, button, a, textarea, select, [contenteditable='true']")) return;
+                                    if (target !== document.body && target !== document.documentElement) return;
+                                    if (event.clientY < editor.getBoundingClientRect().bottom) return;
                                     editor.focus();
                                     AndroidBridge.requestKeyboard();
                                 });
 
+                                function clearHighlight() {
+                                    document.execCommand('hiliteColor', false, 'transparent');
+                                    document.execCommand('backColor', false, 'transparent');
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0) return;
+                                    let node = selection.anchorNode;
+                                    if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+                                    while (node && node !== editor) {
+                                        if (node.style && node.style.backgroundColor) {
+                                            node.style.removeProperty('background-color');
+                                            if (!node.getAttribute('style') || !node.getAttribute('style').trim()) node.removeAttribute('style');
+                                        }
+                                        node = node.parentElement;
+                                    }
+                                }
                                 function insertBase64Image(src) {
                                     editor.focus();
                                     const html = '<img src="' + src + '" /><br>';
@@ -1165,84 +1108,7 @@ fun NoteEditorScreen(
                 }
             )
 
-            // طبقة الرسم الحر باليد (تدعم الخطوط المنحنية والنقاط المفردة للحروف العربية)
-            if (strokes.isNotEmpty() || isDrawingMode) {
-                val cachedPaths = remember(strokes.size, strokes.toList()) {
-                    strokes.map { stroke ->
-                        val path = Path()
-                        stroke.points.forEachIndexed { idx, pair ->
-                            if (idx == 0) path.moveTo(pair.first, pair.second)
-                            else path.lineTo(pair.first, pair.second)
-                        }
-                        path to Color(stroke.colorHex)
-                    }
-                }
 
-                Canvas(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .then(
-                            if (isDrawingMode) {
-                                Modifier
-                                    .pointerInput(selectedPenColor) {
-                                        detectTapGestures { offset ->
-                                            strokes.add(
-                                                SerializableStroke(
-                                                    listOf(offset.x to offset.y, (offset.x + 0.5f) to (offset.y + 0.5f)),
-                                                    selectedPenColor
-                                                )
-                                            )
-                                        }
-                                    }
-                                    .pointerInput(selectedPenColor) {
-                                        detectDragGestures(
-                                            onDragStart = { offset ->
-                                                currentStrokePoints = listOf(offset.x to offset.y)
-                                            },
-                                            onDrag = { change, _ ->
-                                                change.consume()
-                                                currentStrokePoints = currentStrokePoints + (change.position.x to change.position.y)
-                                            },
-                                            onDragEnd = {
-                                                if (currentStrokePoints.size == 1) {
-                                                    val p = currentStrokePoints.first()
-                                                    strokes.add(
-                                                        SerializableStroke(
-                                                            listOf(p, (p.first + 0.5f) to (p.second + 0.5f)),
-                                                            selectedPenColor
-                                                        )
-                                                    )
-                                                } else if (currentStrokePoints.size > 1) {
-                                                    strokes.add(SerializableStroke(currentStrokePoints, selectedPenColor))
-                                                }
-                                                currentStrokePoints = emptyList()
-                                            }
-                                        )
-                                    }
-                            } else Modifier
-                        )
-                ) {
-                    cachedPaths.forEach { (path, color) ->
-                        drawPath(
-                            path = path,
-                            color = color,
-                            style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        )
-                    }
-                    if (currentStrokePoints.isNotEmpty()) {
-                        val livePath = Path()
-                        currentStrokePoints.forEachIndexed { idx, pair ->
-                            if (idx == 0) livePath.moveTo(pair.first, pair.second)
-                            else livePath.lineTo(pair.first, pair.second)
-                        }
-                        drawPath(
-                            path = livePath,
-                            color = Color(selectedPenColor),
-                            style = Stroke(width = 6f, cap = StrokeCap.Round, join = StrokeJoin.Round)
-                        )
-                    }
-                }
-            }
         }
     }
 
@@ -1288,119 +1154,6 @@ fun NoteEditorScreen(
         )
     }
 
-    // نافذة ضبط تاريخ ووقت للتذكير بالملاحظة
-    if (allowReminders && showReminderDialog) {
-        var minutesFromNow by remember { mutableStateOf("10") }
-        val reminderFormatter = remember { SimpleDateFormat("yyyy/MM/dd hh:mm a", Locale.getDefault()) }
-
-        AlertDialog(
-            onDismissRequest = { showReminderDialog = false },
-            containerColor = Color(0xFF1E1E1E),
-            title = { Text(AppLanguage.text(context, "Note Reminder ⏰", "تذكير الملاحظة ⏰"), color = Color.White, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    if (reminderTime != null && reminderTime!! > System.currentTimeMillis()) {
-                        Text(
-                            AppLanguage.text(context, "Current reminder: ${reminderFormatter.format(Date(reminderTime!!))}", "التذكير الحالي: ${reminderFormatter.format(Date(reminderTime!!))}"),
-                            color = Color(0xFF69F0AE),
-                            fontSize = 13.sp
-                        )
-                    }
-                    Button(
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF69F0AE), contentColor = Color.Black),
-                        onClick = {
-                            val cal = Calendar.getInstance()
-                            DatePickerDialog(
-                                context,
-                                { _, year, month, dayOfMonth ->
-                                    TimePickerDialog(
-                                        context,
-                                        { _, hourOfDay, minute ->
-                                            val chosen = Calendar.getInstance().apply {
-                                                set(year, month, dayOfMonth, hourOfDay, minute, 0)
-                                                set(Calendar.MILLISECOND, 0)
-                                            }
-                                            val trigger = chosen.timeInMillis
-                                            if (trigger <= System.currentTimeMillis()) {
-                                                Toast.makeText(context, AppLanguage.text(context, "Please select a future date & time.", "يرجى اختيار تاريخ ووقت في المستقبل."), Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                reminderTime = trigger
-                                                onScheduleReminder(
-                                                    note.copy(
-                                                        title = title.ifBlank { "Note reminder" },
-                                                        plainTextPreview = latestPlainText.get(),
-                                                        reminderTime = trigger
-                                                    ),
-                                                    trigger
-                                                )
-                                                showReminderDialog = false
-                                            }
-                                        },
-                                        cal.get(Calendar.HOUR_OF_DAY),
-                                        cal.get(Calendar.MINUTE),
-                                        false
-                                    ).show()
-                                },
-                                cal.get(Calendar.YEAR),
-                                cal.get(Calendar.MONTH),
-                                cal.get(Calendar.DAY_OF_MONTH)
-                            ).show()
-                        }
-                    ) {
-                        Icon(Icons.Default.CalendarMonth, contentDescription = null)
-                        Spacer(Modifier.width(8.dp))
-                        Text(AppLanguage.text(context, "Pick Exact Date & Time", "اختيار التاريخ والوقت بدقة"), fontWeight = FontWeight.Bold)
-                    }
-
-                    HorizontalDivider(color = Color(0xFF2C2C2C))
-                    Text(AppLanguage.text(context, "Or quick reminder in minutes:", "أو تذكير سريع بالدقائق:"), color = Color.LightGray, fontSize = 13.sp)
-                    OutlinedTextField(
-                        value = minutesFromNow,
-                        onValueChange = { minutesFromNow = it.filter { ch -> ch.isDigit() } },
-                        label = { Text(AppLanguage.text(context, "Minutes from now", "عدد الدقائق من الآن")) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(onClick = {
-                    val mins = (minutesFromNow.toLongOrNull() ?: 10L).coerceAtLeast(1L)
-                    val triggerTime = System.currentTimeMillis() + (mins * 60 * 1000L)
-                    reminderTime = triggerTime
-                    onScheduleReminder(
-                        note.copy(
-                            title = title.ifBlank { "Note reminder" },
-                            plainTextPreview = latestPlainText.get(),
-                            reminderTime = triggerTime
-                        ),
-                        triggerTime
-                    )
-                    showReminderDialog = false
-                }) {
-                    Text(AppLanguage.text(context, "Set Quick Timer", "ضبط مؤقت سريع"))
-                }
-            },
-            dismissButton = {
-                Row {
-                    if (reminderTime != null) {
-                        TextButton(onClick = {
-                            ReminderReceiver.cancelReminder(context, note.id)
-                            reminderTime = null
-                            Toast.makeText(context, AppLanguage.text(context, "Reminder cancelled", "تم إلغاء التذكير"), Toast.LENGTH_SHORT).show()
-                            showReminderDialog = false
-                        }) {
-                            Text(AppLanguage.text(context, "Clear", "مسح"), color = Color(0xFFFF5252))
-                        }
-                    }
-                    TextButton(onClick = { showReminderDialog = false }) {
-                        Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = Color.Gray)
-                    }
-                }
-            }
-        )
-    }
 
     if (showPrivatePdfWarning) {
         AlertDialog(

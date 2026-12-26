@@ -79,19 +79,6 @@ import java.util.concurrent.TimeUnit
 // عقد مخصص يعتمد حصرياً على Storage Access Framework (Intent.ACTION_OPEN_DOCUMENT)
 // لضمان صلاحية قراءة وحذف الملف الأصلي من المعرض دون استخدام Photo Picker نهائياً
 
-private class CountingOutputStream(output: java.io.OutputStream) : java.io.FilterOutputStream(output) {
-    var bytesWritten: Long = 0L
-
-    override fun write(value: Int) {
-        out.write(value)
-        bytesWritten++
-    }
-
-    override fun write(buffer: ByteArray, offset: Int, length: Int) {
-        out.write(buffer, offset, length)
-        bytesWritten += length
-    }
-}
 
 class SafOpenMultipleDocumentsContract : ActivityResultContract<Array<String>, List<Uri>>() {
     override fun createIntent(context: Context, input: Array<String>): Intent {
@@ -355,8 +342,7 @@ fun SecretVaultScreen(
                 }
             },
             onBack = { editingSecretNote = null },
-            onScheduleReminder = { _, _ -> },
-            allowReminders = false,
+            isPrivateNote = true,
             discardIfEmpty = secretNote.id !in secretNotes.map { it.id }
         )
         return
@@ -763,7 +749,6 @@ fun SecretVaultScreen(
                                                     }.toMutableList()
                                                     if (StorageRepository.saveSecretNotes(context, updated)) {
                                                         secretNotes = updated
-                                                        if (!showSecretTrash) ReminderReceiver.cancelReminder(context, note.id)
                                                     } else {
                                                         Toast.makeText(context, AppLanguage.text(context, "Could not update hidden notes.", "تعذّر تحديث الملاحظات المخفية."), Toast.LENGTH_LONG).show()
                                                     }
@@ -806,7 +791,6 @@ fun SecretVaultScreen(
                                                 val updated = secretNotes.filterNot { it.id == note.id }.toMutableList()
                                                 if (StorageRepository.saveSecretNotes(context, updated)) {
                                                     secretNotes = updated
-                                                    ReminderReceiver.cancelReminder(context, note.id)
                                                 } else {
                                                     Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
                                                 }
@@ -966,11 +950,6 @@ fun SecretVaultScreen(
                                         horizontalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
-                                            val icon = when (item.mediaType) {
-                                                VaultMediaType.PHOTO -> Icons.Default.Image
-                                                VaultMediaType.VIDEO -> Icons.Default.PlayCircleFilled
-                                                VaultMediaType.DOCUMENT -> Icons.Default.PictureAsPdf
-                                            }
                                             when (item.mediaType) {
                                                 VaultMediaType.PHOTO -> VaultPhotoThumbnail(item = item)
                                                 VaultMediaType.VIDEO -> VaultVideoThumbnail(item = item)
@@ -1078,7 +1057,6 @@ fun SecretVaultScreen(
             confirmButton = {
                 Button(onClick = {
                     val newName = renamedFolder.trim()
-                    val defaultFolder = savedSubFolders.firstOrNull() ?: "General"
                     if (newName.isBlank() || newName.length > 40 || newName.any { it == '/' || it == '\\' }) {
                         Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
                     } else if (newName.equals(folderBeingRenamed, ignoreCase = true)) {

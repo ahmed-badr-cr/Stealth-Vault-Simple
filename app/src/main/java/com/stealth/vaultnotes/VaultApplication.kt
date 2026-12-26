@@ -7,7 +7,6 @@ class VaultApplication : Application() {
         super.onCreate()
         CrashReportManager.install(this)
         CrashReportManager.recoverPreviousUnexpectedExit(this)
-        CrashReportManager.publishReportsToDownloads(this)
         CrashReportManager.beginSession(this)
     }
 }

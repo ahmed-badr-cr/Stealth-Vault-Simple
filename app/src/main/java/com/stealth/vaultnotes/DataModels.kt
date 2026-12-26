@@ -168,7 +168,6 @@ object StorageRepository {
             val active = list.filterNot { it in expired }.toMutableList()
             if (expired.isNotEmpty() || migrated) {
                 if (savePublicNotes(context, active)) {
-                    expired.forEach { ReminderReceiver.cancelReminder(context, it.id) }
                     active
                 } else {
                     list
@@ -236,9 +235,6 @@ object StorageRepository {
             val rawList: MutableList<NoteItem> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Private notes index is empty or invalid")
             val list = rawList.map { sanitizeNote(it, forceSecret = true) }.toMutableList()
-            // Secret notes never support reminders. Cancel any legacy alarms and remove
-            // reminder timestamps left by older app versions.
-            list.forEach { ReminderReceiver.cancelReminder(context, it.id) }
             val now = System.currentTimeMillis()
             secretNotesUnreadable = false
             var migrated = rawList.any { it.reminderTime != null }
