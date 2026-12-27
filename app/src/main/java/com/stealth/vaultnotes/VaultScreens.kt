@@ -124,6 +124,7 @@ private fun formatVaultFileSize(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
+@Composable
 private fun amoledOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = AmoledPalette.CardElevated, unfocusedContainerColor = AmoledPalette.CardElevated,
     focusedBorderColor = AmoledPalette.Accent, unfocusedBorderColor = AmoledPalette.Border,
@@ -2545,8 +2546,9 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
                     contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 16.dp + navBarBottom),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                items(pageCount, key = { it }) { pageIndex ->
-                    PdfPageImage(file = decryptedFile!!, pageIndex = pageIndex, renderMutex = renderMutex)
+                    items(pageCount, key = { it }) { pageIndex ->
+                        PdfPageImage(file = decryptedFile!!, pageIndex = pageIndex, renderMutex = renderMutex)
+                    }
                 }
             }
             else -> Text(AppLanguage.text(context, "Unsupported document format. Import PDF or plain text files.", "تنسيق المستند غير مدعوم. استورد ملفات PDF أو ملفات نصية عادية."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
