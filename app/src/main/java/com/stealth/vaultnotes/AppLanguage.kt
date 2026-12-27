@@ -25,33 +25,42 @@ object AppLanguage {
     private const val PREFERENCES_NAME = "app_language_preferences"
     private const val LANGUAGE_KEY = "selected_language"
 
-    @Synchronized
+    @Volatile
+    private var cachedLanguage: String? = null
+
     fun getLanguage(context: Context): String {
-        val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-        val saved = preferences.getString(LANGUAGE_KEY, null)
+        cachedLanguage?.let { return it }
 
-        if (saved == ARABIC || saved == ENGLISH) {
-            return saved
+        return synchronized(this) {
+            cachedLanguage?.let { return@synchronized it }
+
+            val preferences = context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+            val saved = preferences.getString(LANGUAGE_KEY, null)
+            val language = if (saved == ARABIC || saved == ENGLISH) {
+                saved
+            } else {
+                // minSdk is 26, so Configuration.locales is available on every supported device.
+                val deviceLocale = context.resources.configuration.locales[0] ?: Locale.getDefault()
+                normalizeLanguageCode(deviceLocale.language).also { detectedLanguage ->
+                    // Persist first-run detection so later device-language changes do not
+                    // override the user's established in-app language.
+                    preferences.edit()
+                        .putString(LANGUAGE_KEY, detectedLanguage)
+                        .apply()
+                }
+            }
+
+            cachedLanguage = language
+            language
         }
-
-        // minSdk is 26, so Configuration.locales is available on every supported device.
-        val deviceLocale = context.resources.configuration.locales[0] ?: Locale.getDefault()
-        val detectedLanguage = normalizeLanguageCode(deviceLocale.language)
-
-        // Persist the first-run detection so later device-language changes do not
-        // override the user's established in-app language.
-        preferences.edit()
-            .putString(LANGUAGE_KEY, detectedLanguage)
-            .apply()
-
-        return detectedLanguage
     }
 
     fun text(context: Context, english: String, arabic: String): String =
         if (getLanguage(context) == ARABIC) arabic else english
 
     fun setLanguage(context: Context, language: String) {
-        val normalized = if (language == ENGLISH) ENGLISH else ARABIC
+        val normalized = normalizeLanguageCode(language)
+        cachedLanguage = normalized
         context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
             .edit()
             .putString(LANGUAGE_KEY, normalized)
@@ -65,11 +74,28 @@ object AppLanguage {
         val activityPackage = MainActivity::class.java.name.substringBeforeLast('.')
         val arabicAlias = ComponentName(context, "$activityPackage.MainActivityArabic")
         val englishAlias = ComponentName(context, "$activityPackage.MainActivityEnglish")
-        val useArabic = language != ENGLISH
+        val useArabic = normalizeLanguageCode(language) == ARABIC
 
         val destinationAlias = if (useArabic) arabicAlias else englishAlias
         val currentAlias = if (useArabic) englishAlias else arabicAlias
-        val flags = PackageManager.DONT_KILL_APP or PackageManager.SYNCHRONOUS
+        val destinationState = packageManager.getComponentEnabledSetting(destinationAlias)
+        val currentState = packageManager.getComponentEnabledSetting(currentAlias)
+        val destinationAlreadyEnabled =
+            destinationState == PackageManager.COMPONENT_ENABLED_STATE_ENABLED ||
+                (destinationAlias == arabicAlias &&
+                    destinationState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+        val currentAlreadyDisabled =
+            currentState == PackageManager.COMPONENT_ENABLED_STATE_DISABLED ||
+                (currentAlias == englishAlias &&
+                    currentState == PackageManager.COMPONENT_ENABLED_STATE_DEFAULT)
+
+        if (destinationAlreadyEnabled && currentAlreadyDisabled) return
+
+        val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            PackageManager.DONT_KILL_APP or PackageManager.SYNCHRONOUS
+        } else {
+            PackageManager.DONT_KILL_APP
+        }
 
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -90,7 +116,7 @@ object AppLanguage {
                 )
             } else {
                 // Older Android versions: enable the destination before disabling
-                // the previous entry, with synchronous package-manager updates.
+                // the previous entry.
                 packageManager.setComponentEnabledSetting(
                     destinationAlias,
                     PackageManager.COMPONENT_ENABLED_STATE_ENABLED,
@@ -105,7 +131,7 @@ object AppLanguage {
 
             Log.i(
                 "AppLanguage",
-                "Launcher alias updated: language=" + language +
+                "Launcher alias updated: language=" + normalizeLanguageCode(language) +
                     ", Arabic=" + packageManager.getComponentEnabledSetting(arabicAlias) +
                     ", English=" + packageManager.getComponentEnabledSetting(englishAlias)
             )

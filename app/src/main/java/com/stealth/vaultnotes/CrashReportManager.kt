@@ -7,9 +7,12 @@ import java.io.FileOutputStream
 import java.io.PrintWriter
 import java.io.StringWriter
 import java.text.SimpleDateFormat
+import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
 import kotlin.system.exitProcess
 
 /**
@@ -26,6 +29,13 @@ object CrashReportManager {
     private const val MAX_BREADCRUMBS = 45
 
     private val installed = AtomicBoolean(false)
+    private val stateLock = ReentrantLock()
+    private val fileLock = ReentrantLock()
+    private val breadcrumbs = ArrayDeque<String>(MAX_BREADCRUMBS)
+    private var breadcrumbsSeeded = false
+
+    private val contentUriRegex = Regex("""content://\S+""")
+    private val appStorageRegex = Regex("""/data/(?:data|user/\d+)/\S+""")
 
     @Volatile
     private var previousHandler: Thread.UncaughtExceptionHandler? = null
@@ -54,41 +64,54 @@ object CrashReportManager {
         }
     }
 
-    @Synchronized
     fun beginSession(context: Context) {
         val prefs = preferences(context)
-        prefs.edit()
-            .putBoolean(KEY_VIEWER_ACTIVE, false)
-            .putString(KEY_VIEWER_STATE, "")
-            .putString(KEY_BREADCRUMBS, "")
-            .apply()
+        stateLock.lock()
+        try {
+            breadcrumbs.clear()
+            breadcrumbsSeeded = true
+            prefs.edit()
+                .putBoolean(KEY_VIEWER_ACTIVE, false)
+                .putString(KEY_VIEWER_STATE, "")
+                .putString(KEY_BREADCRUMBS, "")
+                .apply()
+        } finally {
+            stateLock.unlock()
+        }
         recordEvent(context, "Application process started")
     }
 
-    @Synchronized
     fun recordEvent(context: Context, event: String, error: Throwable? = null) {
         try {
             val prefs = preferences(context)
-            val existing = prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
-                .lineSequence()
-                .filter { it.isNotBlank() }
-                .toList()
-
-            val safeEvent = redact(context, event).take(1200)
-            val line = "${timestamp()} | $safeEvent"
-            val errorText = if (error == null) "" else {
-                val writer = StringWriter()
-                error.printStackTrace(PrintWriter(writer))
-                "\n${redact(context, writer.toString()).take(5000)}"
+            val safeEvent = singleLine(redact(context, event)).take(1200)
+            val errorSummary = if (error == null) {
+                ""
+            } else {
+                val safeMessage = singleLine(redact(context, error.message.orEmpty())).take(300)
+                val topFrame = error.stackTrace.firstOrNull()?.let {
+                    singleLine(redact(context, it.toString())).take(300)
+                }.orEmpty()
+                " | ${error.javaClass.simpleName}: $safeMessage" +
+                    if (topFrame.isNotBlank()) " @ $topFrame" else ""
             }
-            val updated = (existing + (line + errorText)).takeLast(MAX_BREADCRUMBS)
-            prefs.edit().putString(KEY_BREADCRUMBS, updated.joinToString("\n")).apply()
+            val line = "${timestamp()} | $safeEvent$errorSummary"
+
+            stateLock.lock()
+            try {
+                seedBreadcrumbsLocked(prefs)
+                appendBreadcrumbLocked(line)
+                prefs.edit()
+                    .putString(KEY_BREADCRUMBS, breadcrumbs.joinToString("\n"))
+                    .apply()
+            } finally {
+                stateLock.unlock()
+            }
         } catch (_: Throwable) {
             // Diagnostics must never interrupt the app.
         }
     }
 
-    @Synchronized
     fun setViewerState(
         context: Context,
         page: Int,
@@ -96,14 +119,21 @@ object CrashReportManager {
         itemId: String
     ) {
         val state = "active=true page=$page mediaType=$mediaType item=${itemId.take(8)}"
-        preferences(context).edit()
-            .putBoolean(KEY_VIEWER_ACTIVE, true)
-            .putString(KEY_VIEWER_STATE, state)
-            .apply()
-        recordEvent(context, "Media viewer page selected: $state")
+        val prefs = preferences(context)
+        stateLock.lock()
+        try {
+            prefs.edit()
+                .putBoolean(KEY_VIEWER_ACTIVE, true)
+                .putString(KEY_VIEWER_STATE, state)
+                .apply()
+            seedBreadcrumbsLocked(prefs)
+            appendBreadcrumbLocked("${timestamp()} | Viewer page selected: ${singleLine(state)}")
+            prefs.edit().putString(KEY_BREADCRUMBS, breadcrumbs.joinToString("\n")).apply()
+        } finally {
+            stateLock.unlock()
+        }
     }
 
-    @Synchronized
     fun clearViewerState(context: Context, persistSynchronously: Boolean = false) {
         val editor = preferences(context).edit()
             .putBoolean(KEY_VIEWER_ACTIVE, false)
@@ -121,15 +151,14 @@ object CrashReportManager {
      * If the previous process disappeared while the media viewer was active, preserve
      * that as a possible unexpected exit, without claiming a confirmed Java crash.
      */
-    @Synchronized
     fun recoverPreviousUnexpectedExit(context: Context) {
         val prefs = preferences(context)
         if (!prefs.getBoolean(KEY_VIEWER_ACTIVE, false)) return
 
         val viewerState = prefs.getString(KEY_VIEWER_STATE, "unknown viewer state").orEmpty()
-        val breadcrumbs = prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+        val recentBreadcrumbs = readBreadcrumbsSnapshot(prefs)
         val report = buildString {
-            appendLine("STEALTH VAULT - POSSIBLE UNEXPECTED PROCESS EXIT")
+            appendLine("NOTES APP - POSSIBLE UNEXPECTED PROCESS EXIT")
             appendLine("This is not a confirmed Java crash. Android may have terminated the process, or a native component may have failed.")
             appendLine("Time detected: ${timestamp()}")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
@@ -139,7 +168,7 @@ object CrashReportManager {
             appendLine("Last viewer state: $viewerState")
             appendLine()
             appendLine("Recent diagnostic events:")
-            appendLine(breadcrumbs.ifBlank { "No diagnostic events were recorded." })
+            appendLine(recentBreadcrumbs.ifBlank { "No diagnostic events were recorded." })
         }
         writeReportFile(context, "possible-exit", report)
         clearViewerState(context, persistSynchronously = true)
@@ -162,8 +191,11 @@ object CrashReportManager {
     }
 
     fun getLatestReportFileName(context: Context): String {
-        return latestReportFile(context)?.name ?: "stealth-vault-crash-report.txt"
+        return latestReportFile(context)?.name ?: "notes-diagnostic-report.txt"
     }
+
+    fun getStorageLocationDescription(): String =
+        "App-private storage: filesDir/crash_reports"
 
     private fun latestReportFile(context: Context): File? {
         return reportDirectory(context).listFiles()
@@ -180,11 +212,25 @@ object CrashReportManager {
         throwable.printStackTrace(PrintWriter(stackWriter))
 
         val prefs = preferences(context)
-        val viewerState = prefs.getString(KEY_VIEWER_STATE, "not in media viewer").orEmpty()
-        val breadcrumbs = prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+        val viewerState = prefs.getString(KEY_VIEWER_STATE, "not in viewer").orEmpty()
+        val breadcrumbsSnapshot = try {
+            if (stateLock.tryLock(150, TimeUnit.MILLISECONDS)) {
+                try {
+                    seedBreadcrumbsLocked(prefs)
+                    breadcrumbs.joinToString("\n")
+                } finally {
+                    stateLock.unlock()
+                }
+            } else {
+                prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+        }
 
         val report = buildString {
-            appendLine("STEALTH VAULT - UNCAUGHT EXCEPTION")
+            appendLine("NOTES APP - UNCAUGHT EXCEPTION")
             appendLine("Time: ${timestamp()}")
             appendLine("Thread: ${thread.name} (id=${thread.id})")
             appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL}")
@@ -197,35 +243,88 @@ object CrashReportManager {
             appendLine(redact(context, stackWriter.toString()))
             appendLine()
             appendLine("Recent diagnostic events:")
-            appendLine(breadcrumbs.ifBlank { "No diagnostic events were recorded." })
+            appendLine(breadcrumbsSnapshot.ifBlank { "No diagnostic events were recorded." })
         }
 
         writeReportFile(context, "crash", report)
         clearViewerState(context, persistSynchronously = true)
     }
 
-    @Synchronized
     private fun writeReportFile(context: Context, prefix: String, content: String) {
-        val directory = reportDirectory(context)
-        if (!directory.exists() && !directory.mkdirs()) return
-
-        val file = File(directory, "$prefix-${fileTimestamp()}.txt")
-        FileOutputStream(file).use { output ->
-            output.write(redact(context, content).toByteArray(Charsets.UTF_8))
-            output.flush()
-            output.fd.sync()
+        val crashHandlerCall = prefix == "crash"
+        val locked = if (crashHandlerCall) {
+            try {
+                fileLock.tryLock(250, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+        } else {
+            fileLock.lock()
+            true
         }
-        preferences(context).edit().putBoolean(KEY_PENDING_NOTICE, true).commit()
+        if (!locked) return
 
-        directory.listFiles()
-            ?.filter { it.isFile && it.name.endsWith(".txt") }
-            ?.sortedByDescending { it.lastModified() }
-            ?.drop(10)
-            ?.forEach { it.delete() }
+        try {
+            val directory = reportDirectory(context)
+            if (!directory.exists() && !directory.mkdirs()) return
+
+            val file = File(directory, "$prefix-${fileTimestamp()}.txt")
+            FileOutputStream(file).use { output ->
+                output.write(redact(context, content).toByteArray(Charsets.UTF_8))
+                output.flush()
+                output.fd.sync()
+            }
+            preferences(context).edit().putBoolean(KEY_PENDING_NOTICE, true).commit()
+
+            directory.listFiles()
+                ?.filter { it.isFile && it.name.endsWith(".txt") }
+                ?.sortedByDescending { it.lastModified() }
+                ?.drop(10)
+                ?.forEach { it.delete() }
+        } finally {
+            fileLock.unlock()
+        }
     }
 
-    fun getStorageLocationDescription(): String =
-        "App-private storage: filesDir/crash_reports"
+    private fun seedBreadcrumbsLocked(prefs: android.content.SharedPreferences) {
+        if (breadcrumbsSeeded) return
+        if (breadcrumbs.isEmpty()) {
+            prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+                .lineSequence()
+                .filter { it.isNotBlank() }
+                .toList()
+                .takeLast(MAX_BREADCRUMBS)
+                .forEach { breadcrumbs.addLast(singleLine(it)) }
+        }
+        breadcrumbsSeeded = true
+    }
+
+    private fun appendBreadcrumbLocked(entry: String) {
+        if (breadcrumbs.size >= MAX_BREADCRUMBS) breadcrumbs.removeFirst()
+        breadcrumbs.addLast(singleLine(entry))
+    }
+
+    private fun readBreadcrumbsSnapshot(prefs: android.content.SharedPreferences): String {
+        return try {
+            if (stateLock.tryLock(150, TimeUnit.MILLISECONDS)) {
+                try {
+                    seedBreadcrumbsLocked(prefs)
+                    breadcrumbs.joinToString("\n")
+                } finally {
+                    stateLock.unlock()
+                }
+            } else {
+                prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
+        }
+    }
+
+    private fun singleLine(value: String): String =
+        value.replace('\r', ' ').replace('\n', ' ')
 
     private fun reportDirectory(context: Context): File =
         File(context.filesDir, "crash_reports")
@@ -249,5 +348,7 @@ object CrashReportManager {
         return value
             .replace(context.cacheDir.absolutePath, "[app-cache]")
             .replace(context.filesDir.absolutePath, "[app-private]")
+            .replace(contentUriRegex, "[content-uri]")
+            .replace(appStorageRegex, "[app-storage]")
     }
 }
