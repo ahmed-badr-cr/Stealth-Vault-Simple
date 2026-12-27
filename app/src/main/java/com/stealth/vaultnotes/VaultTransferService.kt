@@ -422,11 +422,20 @@ class VaultTransferService : Service() {
         var completed = 0
         originalsRemaining = 0
         journal.entries.forEach entryLoop@ { entry ->
-            val uri = entry.sourceUri?.let(Uri::parse) ?: return@entryLoop
-            val prefix = entry.blobPrefix ?: return@entryLoop
+            val uri = entry.sourceUri?.let(Uri::parse) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
+            val prefix = entry.blobPrefix ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
             val item = SecurityCrypto.importAndMoveFileViaSAF(
                 this, uri, type, journal.subFolder ?: "General", prefix
-            ) ?: return@entryLoop
+            ) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
 
             // Merge into the latest index under StorageRepository's shared lock so
             // a concurrent app lifecycle transition cannot overwrite unrelated rows.
@@ -435,6 +444,7 @@ class VaultTransferService : Service() {
             }
             if (!saved) {
                 StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)?.delete()
+                updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
 
@@ -463,7 +473,10 @@ class VaultTransferService : Service() {
             ?: throw IllegalStateException("Vault index is unreadable")
         var completed = 0
         journal.entries.forEachIndexed { index, entry ->
-            val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: return@forEachIndexed
+            val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
             if (latestIndex.none { it.id == item.id }) {
                 val orphanBlob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
                 if (orphanBlob != null && orphanBlob.exists() && !orphanBlob.delete() && orphanBlob.exists()) {
@@ -478,9 +491,14 @@ class VaultTransferService : Service() {
                 return@forEachIndexed
             }
 
-            val temporaryName = entry.temporaryName ?: return@forEachIndexed
-            val created = destination.createFile(item.mimeType, temporaryName)
-                ?: return@forEachIndexed
+            val temporaryName = entry.temporaryName ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
+            val created = destination.createFile(item.mimeType, temporaryName) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
             entry.targetUri = created.uri.toString()
             entry.state = "COPYING"
             VaultTransferManager.writeJournal(journalFile, journal, key)
