@@ -316,12 +316,12 @@ object SecurityCrypto {
             }
             ByteArray(32).also { SecureRandom().nextBytes(it) }
         }
-        val master = getOrCreateKeystoreKey()
-        val wrapped = wrapDataKey(master, raw)
-        check(prefs.edit().putString(KEY_AES_WRAPPED, wrapped).remove(KEY_AES_RAW).commit()) {
-            "Unable to migrate vault key safely"
-        }
         try {
+            val master = getOrCreateKeystoreKey()
+            val wrapped = wrapDataKey(master, raw)
+            check(prefs.edit().putString(KEY_AES_WRAPPED, wrapped).remove(KEY_AES_RAW).commit()) {
+                "Unable to migrate vault key safely"
+            }
             val secretKey = SecretKeySpec(raw, "AES")
             synchronized(sessionLock) {
                 check(vaultSessionUnlocked) { "Vault session was locked during key creation" }
