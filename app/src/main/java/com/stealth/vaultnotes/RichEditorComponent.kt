@@ -505,21 +505,21 @@ fun NoteEditorScreen(
                         }
                     },
                     actions = {
-                        IconButton(Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('undo');", null) }) {
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('undo');", null) }) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = AppLanguage.text(context, "Undo", "تراجع"), tint = AmoledPalette.TextSecondary)
                         }
                         Spacer(Modifier.width(5.dp))
-                        IconButton(Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('redo');", null) }) {
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('redo');", null) }) {
                             Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = AppLanguage.text(context, "Redo", "إعادة"), tint = AmoledPalette.TextSecondary)
                         }
                         Spacer(Modifier.width(5.dp))
-                        IconButton(Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.AccentMuted).border(1.dp, AmoledPalette.Accent, CircleShape), enabled = !isSaving, onClick = { saveInPlace() }) {
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.AccentMuted).border(1.dp, AmoledPalette.Accent, CircleShape), enabled = !isSaving, onClick = { saveInPlace() }) {
                             Icon(Icons.Default.Check, contentDescription = AppLanguage.text(context, "Save", "حفظ"), tint = AmoledPalette.Accent)
                         }
                         Spacer(Modifier.width(5.dp))
                         var showNoteOptions by remember(note.id) { mutableStateOf(false) }
                         Box {
-                            IconButton(Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { showNoteOptions = true }) {
+                            IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { showNoteOptions = true }) {
                                 Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary)
                             }
                             MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
