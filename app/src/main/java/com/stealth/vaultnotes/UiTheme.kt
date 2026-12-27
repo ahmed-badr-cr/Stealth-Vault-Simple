@@ -1,5 +1,17 @@
 package com.stealth.vaultnotes
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.unit.Dp
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
@@ -64,6 +76,29 @@ private val AmoledDarkColorScheme = darkColorScheme(
 fun AmoledVaultTheme(content: @Composable () -> Unit) {
     MaterialTheme(
         colorScheme = AmoledDarkColorScheme,
+        content = content
+    )
+}
+
+ 
+@Composable
+fun AmoledCircleIconButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    size: Dp = 38.dp,
+    enabled: Boolean = true,
+    containerColor: Color = AmoledPalette.Card,
+    borderColor: Color = AmoledPalette.Border,
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(containerColor)
+            .border(1.dp, borderColor, CircleShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+        contentAlignment = Alignment.Center,
         content = content
     )
 }
