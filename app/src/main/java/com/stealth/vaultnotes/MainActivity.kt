@@ -56,6 +56,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -195,8 +197,10 @@ class MainActivity : ComponentActivity() {
 
 private fun daysRemainingInPublicTrash(trashedAt: Long?): Long {
     if (trashedAt == null) return 30L
-    val remainingMillis = (30L * 24 * 60 * 60 * 1000L) - (System.currentTimeMillis() - trashedAt)
-    return TimeUnit.MILLISECONDS.toDays(remainingMillis).coerceIn(0L, 30L)
+    val dayMs = TimeUnit.DAYS.toMillis(1)
+    val remainingMillis = (30L * dayMs) - (System.currentTimeMillis() - trashedAt)
+    if (remainingMillis <= 0L) return 0L
+    return ((remainingMillis + dayMs - 1L) / dayMs).coerceIn(1L, 30L)
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
@@ -222,6 +226,8 @@ fun StealthNotesApp(
 
     var isFirstRun by remember { mutableStateOf(SecurityCrypto.isFirstRun(context)) }
     var publicNotes by remember { mutableStateOf<List<NoteItem>>(emptyList()) }
+    val publicNotesMutex = remember { Mutex() }
+    var hasReadError by remember { mutableStateOf(StorageRepository.hasPublicNotesReadError()) }
     var isLoadingNotes by remember { mutableStateOf(true) }
     var searchQuery by remember { mutableStateOf("") }
     var showTrashBin by remember { mutableStateOf(false) }
@@ -233,10 +239,22 @@ fun StealthNotesApp(
     var selectedLanguage by remember { mutableStateOf(AppLanguage.getLanguage(context)) }
     var showOverflowMenu by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
-        publicNotes = withContext(Dispatchers.IO) { StorageRepository.loadPublicNotes(context) }
-        isLoadingNotes = false
+    suspend fun reloadPublicNotes() {
+        publicNotesMutex.withLock {
+            publicNotes = withContext(Dispatchers.IO) { StorageRepository.loadPublicNotes(context) }
+            hasReadError = StorageRepository.hasPublicNotesReadError()
+            isLoadingNotes = false
+        }
     }
+    suspend fun mutatePublicNotes(transform: (List<NoteItem>) -> List<NoteItem>): Boolean =
+        publicNotesMutex.withLock {
+            val updated = transform(publicNotes)
+            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, updated) }
+            if (saved) publicNotes = updated
+            hasReadError = StorageRepository.hasPublicNotesReadError()
+            saved
+        }
+    LaunchedEffect(Unit) { reloadPublicNotes() }
 
     // تصدير النوتس العادية في ملف واحد
     val exportLauncher = rememberLauncherForActivityResult(
@@ -247,8 +265,9 @@ fun StealthNotesApp(
                 val ok = withContext(Dispatchers.IO) {
                     try {
                         val json = StorageRepository.exportPublicNotesJson(context)
-                        val stream = context.contentResolver.openOutputStream(it) ?: return@withContext false
-                        stream.use { out -> out.write(json.toByteArray(Charsets.UTF_8)) }
+                        val stream = try { context.contentResolver.openOutputStream(it, "wt") } catch (_: Exception) { null }
+                            ?: context.contentResolver.openOutputStream(it) ?: return@withContext false
+                        stream.use { out -> out.write(json.toByteArray(Charsets.UTF_8)); out.flush() }
                         true
                     } catch (_: Exception) {
                         false
@@ -269,38 +288,41 @@ fun StealthNotesApp(
     ) { uri: Uri? ->
         uri?.let {
             scope.launch {
-                val importedOk = withContext(Dispatchers.IO) {
-                    try {
-                        val maxBackupBytes = 10 * 1024 * 1024
-                        val reportedSize = context.contentResolver.query(it, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
-                            if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
-                        }
-                        if (reportedSize != null && reportedSize > maxBackupBytes) throw IllegalArgumentException("Backup exceeds size limit")
-                        val bytes = ByteArrayOutputStream().use { output ->
-                            val input = context.contentResolver.openInputStream(it) ?: throw IllegalArgumentException("Unable to read backup")
-                            input.use { stream ->
-                                val buffer = ByteArray(8 * 1024)
-                                var totalBytes = 0
-                                while (true) {
-                                    val count = stream.read(buffer)
-                                    if (count == -1) break
-                                    totalBytes += count
-                                    if (totalBytes > maxBackupBytes) throw IllegalArgumentException("Backup exceeds size limit")
-                                    output.write(buffer, 0, count)
-                                }
+                val importedOk = publicNotesMutex.withLock {
+                    val imported = withContext(Dispatchers.IO) {
+                        try {
+                            val maxBackupBytes = 10 * 1024 * 1024
+                            val reportedSize = context.contentResolver.query(it, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getLong(0) else null
                             }
-                            output.toByteArray()
-                        }
-                        StorageRepository.importPublicNotesJson(context, bytes.toString(Charsets.UTF_8))
-                    } catch (_: Exception) {
-                        false
+                            if (reportedSize != null && reportedSize > maxBackupBytes) throw IllegalArgumentException("Backup exceeds size limit")
+                            val bytes = ByteArrayOutputStream().use { output ->
+                                val input = context.contentResolver.openInputStream(it) ?: throw IllegalArgumentException("Unable to read backup")
+                                input.use { stream ->
+                                    val buffer = ByteArray(8 * 1024)
+                                    var totalBytes = 0
+                                    while (true) {
+                                        val count = stream.read(buffer)
+                                        if (count == -1) break
+                                        totalBytes += count
+                                        if (totalBytes > maxBackupBytes) throw IllegalArgumentException("Backup exceeds size limit")
+                                        output.write(buffer, 0, count)
+                                    }
+                                }
+                                output.toByteArray()
+                            }
+                            StorageRepository.importPublicNotesJson(context, bytes.toString(Charsets.UTF_8))
+                        } catch (_: Exception) { false }
                     }
+                    if (imported) publicNotes = withContext(Dispatchers.IO) { StorageRepository.loadPublicNotes(context) }
+                    hasReadError = StorageRepository.hasPublicNotesReadError()
+                    imported
                 }
-                if (importedOk) {
-                    publicNotes = withContext(Dispatchers.IO) { StorageRepository.loadPublicNotes(context) }
-                    Toast.makeText(context, AppLanguage.text(context, "Notes imported successfully ✅", "تم استيراد الملاحظات بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(context, AppLanguage.text(context, "Backup file is too large or invalid.", "ملف النسخة الاحتياطية كبير جدًا أو غير صالح."), Toast.LENGTH_SHORT).show()
+                if (importedOk) Toast.makeText(context, AppLanguage.text(context, "Notes imported successfully ✅", "تم استيراد الملاحظات بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                else {
+                    val message = if (StorageRepository.hasPublicNotesReadError()) AppLanguage.text(context, "Notes storage could not be read safely. Import was cancelled to protect your data.", "تعذّرت قراءة تخزين الملاحظات بأمان. تم إلغاء الاستيراد لحماية بياناتك.")
+                    else AppLanguage.text(context, "Backup file is too large or invalid.", "ملف النسخة الاحتياطية كبير جدًا أو غير صالح.")
+                    Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
                 }
             }
         }
@@ -429,13 +451,15 @@ fun StealthNotesApp(
                     shape = RoundedCornerShape(16.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AmoledPalette.Accent,
-                        contentColor = AmoledPalette.OnAccent
+                        contentColor = AmoledPalette.OnAccent,
+                        disabledContainerColor = AmoledPalette.AccentMuted,
+                        disabledContentColor = AmoledPalette.Accent
                     ),
                     onClick = { submitSetupPasscode() },
                     enabled = !isSavingPasscode
                 ) {
                     if (isSavingPasscode) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AmoledPalette.OnAccent, strokeWidth = 2.dp)
+                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp)
                     } else {
                         Text(AppLanguage.text(context, "Get started", "ابدأ الآن"), fontWeight = FontWeight.Bold, fontSize = 16.sp)
                     }
@@ -463,18 +487,35 @@ fun StealthNotesApp(
             printContext = printContext,
             note = note,
             onSave = { updated ->
-                val list = publicNotes.toMutableList()
-                val idx = list.indexOfFirst { it.id == updated.id }
-                if (idx >= 0) list[idx] = updated else list.add(0, updated)
-                val saved = withContext(Dispatchers.IO) {
-                    StorageRepository.savePublicNotes(context, list)
+                val saved = mutatePublicNotes { current ->
+                    val list = current.toMutableList()
+                    val idx = list.indexOfFirst { it.id == updated.id }
+                    if (idx >= 0) list[idx] = updated else list.add(0, updated)
+                    list
                 }
-                if (saved) {
-                    publicNotes = list
-                } else {
-                    throw IllegalStateException("Failed to save public note")
-                }
+                if (!saved) throw IllegalStateException("Failed to save public note")
             },
+            onMoveToTrash = if (publicNotes.any { it.id == note.id }) {
+                {
+                    scope.launch {
+                        val movedAt = System.currentTimeMillis()
+                        val saved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = true, trashedAt = movedAt) else it } }
+                        if (saved) {
+                            activeNoteForEdit = null
+                            newNoteId = null
+                            snackbarHostState.currentSnackbarData?.dismiss()
+                            val result = snackbarHostState.showSnackbar(
+                                message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
+                                actionLabel = AppLanguage.text(context, "Undo", "تراجع"), duration = SnackbarDuration.Short
+                            )
+                            if (result == SnackbarResult.ActionPerformed) {
+                                val restored = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
+                                if (!restored) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                            }
+                        } else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            } else null,
             onBack = { activeNoteForEdit = null; newNoteId = null },
             discardIfEmpty = note.id == newNoteId,
         )
@@ -499,18 +540,13 @@ fun StealthNotesApp(
     val activeNotesCount = remember(publicNotes) { publicNotes.count { !it.isTrashed } }
     val trashedNotesCount = remember(publicNotes) { publicNotes.count { it.isTrashed } }
     val inTrash = showTrashBin
-    val readError = StorageRepository.hasPublicNotesReadError()
+    val readError = hasReadError
 
     fun restorePublicNote(note: NoteItem) {
-        val updated = publicNotes.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
         scope.launch {
-            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, updated) }
-            if (saved) {
-                publicNotes = updated
-                Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-            }
+            val saved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
+            if (saved) Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+            else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -576,8 +612,10 @@ fun StealthNotesApp(
                             DropdownMenuItem(
                                 text = { Text(AppLanguage.text(context, "Export Notes (JSON)", "تصدير الملاحظات (JSON)"), color = AmoledPalette.TextPrimary) },
                                 leadingIcon = { Icon(Icons.Default.UploadFile, null, tint = AmoledPalette.Accent) },
+                                enabled = !isLoadingNotes,
                                 onClick = {
                                     showOverflowMenu = false
+                                    if (isLoadingNotes) return@DropdownMenuItem
                                     if (StorageRepository.hasPublicNotesReadError()) {
                                         Toast.makeText(context, AppLanguage.text(context, "Could not export notes.", "تعذّر تصدير الملاحظات."), Toast.LENGTH_SHORT).show()
                                         return@DropdownMenuItem
@@ -588,8 +626,10 @@ fun StealthNotesApp(
                             DropdownMenuItem(
                                 text = { Text(AppLanguage.text(context, "Import Notes (JSON)", "استيراد الملاحظات (JSON)"), color = AmoledPalette.TextPrimary) },
                                 leadingIcon = { Icon(Icons.Default.Download, null, tint = AmoledPalette.Accent) },
+                                enabled = !isLoadingNotes,
                                 onClick = {
                                     showOverflowMenu = false
+                                    if (isLoadingNotes) return@DropdownMenuItem
                                     importLauncher.launch(arrayOf("application/json", "*/*"))
                                 }
                             )
@@ -600,7 +640,7 @@ fun StealthNotesApp(
             }
         },
         floatingActionButton = {
-            if (!inTrash && !readError) {
+            if (!inTrash && !hasReadError && !isLoadingNotes) {
                 FloatingActionButton(
                     modifier = Modifier.navigationBarsPadding(),
                     shape = RoundedCornerShape(18.dp),
@@ -656,6 +696,7 @@ fun StealthNotesApp(
                                         false to e
                                     }
                                 }
+                                if (verification.first) searchQuery = ""
                                 if (!isVaultUnlockProgressActive() || !activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                                     SecurityCrypto.lockVaultSession(context)
                                     onVaultUnlockProgressChange(false)
@@ -675,14 +716,14 @@ fun StealthNotesApp(
                                         runCatching { VaultTransferManager.recoverPending(context) }
                                     }
                                     if (recovery.isSuccess && isVaultUnlockProgressActive() && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
-                                        onVaultUnlockProgressChange(false)
-                                        searchQuery = ""
-                                        focusManager.clearFocus()
-                                        onVaultStateChange(true)
-                                    } else {
-                                        SecurityCrypto.lockVaultSession(context)
-                                        onVaultUnlockProgressChange(false)
-                                        if (recovery.isFailure && isVaultUnlockProgressActive() && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
+                                         onVaultUnlockProgressChange(false)
+                                         focusManager.clearFocus()
+                                         onVaultStateChange(true)
+                                     } else {
+                                         val wasUnlockStillActive = isVaultUnlockProgressActive()
+                                         SecurityCrypto.lockVaultSession(context)
+                                         onVaultUnlockProgressChange(false)
+                                         if (recovery.isFailure && wasUnlockStillActive && activity.lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED)) {
                                             Toast.makeText(
                                                 context,
                                                 AppLanguage.text(context, "Unable to complete action right now.", "تعذّر تنفيذ الإجراء الآن."),
@@ -802,9 +843,15 @@ fun StealthNotesApp(
                                 Spacer(Modifier.height(12.dp))
                                 Text(
                                     AppLanguage.text(context, "Notes could not be read safely. Existing data has been protected; do not clear app data.", "تعذّرت قراءة الملاحظات بأمان. تمت حماية البيانات الحالية؛ لا تمسح بيانات التطبيق."),
-                                    color = AmoledPalette.TextPrimary,
-                                    fontSize = 13.sp
+                                    color = AmoledPalette.TextPrimary, fontSize = 13.sp
                                 )
+                                Spacer(Modifier.height(12.dp))
+                                Button(
+                                    onClick = { isLoadingNotes = true; scope.launch { reloadPublicNotes() } },
+                                    shape = RoundedCornerShape(50),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated, contentColor = AmoledPalette.Accent),
+                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                                ) { Text(AppLanguage.text(context, "Retry", "إعادة المحاولة"), fontWeight = FontWeight.SemiBold) }
                             }
                         }
                     } else {
@@ -855,34 +902,25 @@ fun StealthNotesApp(
                                     },
                                     onLongClick = {
                                         val movingToTrash = !inTrash
-                                        val updated = publicNotes.map {
-                                            if (it.id == note.id) {
-                                                if (movingToTrash) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis())
-                                                else it.copy(isTrashed = false, trashedAt = null)
-                                            } else it
-                                        }.toMutableList()
                                         scope.launch {
-                                            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, updated) }
-                                            if (saved) {
-                                                publicNotes = updated
-                                                if (movingToTrash) {
-                                                    snackbarHostState.currentSnackbarData?.dismiss()
-                                                    val result = snackbarHostState.showSnackbar(
-                                                        message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
-                                                        actionLabel = AppLanguage.text(context, "Undo", "تراجع"),
-                                                        duration = SnackbarDuration.Short
-                                                    )
-                                                    if (result == SnackbarResult.ActionPerformed) {
-                                                        val restored = publicNotes.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
-                                                        val undoSaved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, restored) }
-                                                        if (undoSaved) publicNotes = restored else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                                                    }
-                                                } else {
-                                                    Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
-                                                }
-                                            } else {
-                                                Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                                            val saved = mutatePublicNotes { current ->
+                                                current.map { if (it.id == note.id) {
+                                                    if (movingToTrash) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis())
+                                                    else it.copy(isTrashed = false, trashedAt = null)
+                                                } else it }
                                             }
+                                            if (saved && movingToTrash) {
+                                                snackbarHostState.currentSnackbarData?.dismiss()
+                                                val result = snackbarHostState.showSnackbar(
+                                                    message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
+                                                    actionLabel = AppLanguage.text(context, "Undo", "تراجع"), duration = SnackbarDuration.Short
+                                                )
+                                                if (result == SnackbarResult.ActionPerformed) {
+                                                    val undoSaved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
+                                                    if (!undoSaved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                                                }
+                                            } else if (saved) Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+                                            else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
                                         }
                                     }
                                 )
@@ -922,36 +960,32 @@ fun StealthNotesApp(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Spacer(Modifier.height(12.dp))
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
+                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     val daysLeft = daysRemainingInPublicTrash(note.trashedAt)
-                                    Text(dateFormatter.format(Date(note.updatedAt)) + if (inTrash) AppLanguage.text(context, " • ${daysLeft}d left", " • متبقي $daysLeft يوم") else "", color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                    Text(
+                                        dateFormatter.format(Date(note.updatedAt)) + if (inTrash) AppLanguage.text(context, " • " + daysLeft + "d left", " • متبقي " + daysLeft + " يوم") else "",
+                                        color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f),
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                    )
                                     if (inTrash) {
-                                        Row(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(50))
-                                                .background(AmoledPalette.SuccessMuted, RoundedCornerShape(50))
-                                                .clickable { restorePublicNote(note) }
-                                                .padding(horizontal = 9.dp, vertical = 6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(Icons.Default.Restore, contentDescription = null, tint = AmoledPalette.Success, modifier = Modifier.size(13.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(AppLanguage.text(context, "Restore", "استعادة"), color = AmoledPalette.Success, fontSize = 10.sp)
-                                        }
-                                    }
-                                }
-                                if (inTrash) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                        AmoledCircleIconButton(
-                                            onClick = { notePendingPermanentDelete = note },
-                                            size = 36.dp,
-                                            containerColor = AmoledPalette.DangerMuted,
-                                            borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)
-                                        ) {
-                                            Icon(Icons.Default.DeleteForever, contentDescription = AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
+                                        Spacer(Modifier.width(8.dp))
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                            Row(
+                                                modifier = Modifier.clip(RoundedCornerShape(50.dp))
+                                                    .background(AmoledPalette.SuccessMuted, RoundedCornerShape(50.dp))
+                                                    .border(1.dp, AmoledPalette.Success.copy(alpha = 0.35f), RoundedCornerShape(50.dp))
+                                                    .clickable { restorePublicNote(note) }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Icon(Icons.Default.Restore, contentDescription = null, tint = AmoledPalette.Success, modifier = Modifier.size(13.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(AppLanguage.text(context, "Restore", "استعادة"), color = AmoledPalette.Success, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                            }
+                                            AmoledCircleIconButton(onClick = { notePendingPermanentDelete = note }, size = 36.dp,
+                                                containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)) {
+                                                Icon(Icons.Default.DeleteForever, contentDescription = AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
+                                            }
                                         }
                                     }
                                 }
@@ -976,12 +1010,10 @@ fun StealthNotesApp(
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
                     onClick = {
-                        val updated = publicNotes.filterNot { it.id == note.id }.toMutableList()
                         notePendingPermanentDelete = null
                         scope.launch {
-                            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, updated) }
-                            if (saved) publicNotes = updated
-                            else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                            val saved = mutatePublicNotes { current -> current.filterNot { it.id == note.id } }
+                            if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
                         }
                     }
                 ) { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"), fontWeight = FontWeight.Bold) }
@@ -1049,6 +1081,7 @@ fun StealthNotesApp(
                             // Persist and apply the in-app language immediately.
                             // Launcher label is synchronized later in MainActivity.onStop().
                             AppLanguage.setLanguage(context, selectedLanguage)
+                            Locale.setDefault(Locale.forLanguageTag(selectedLanguage))
                             onLanguageChanged(selectedLanguage)
                         }
                     }
@@ -1081,12 +1114,10 @@ fun StealthNotesApp(
                     shape = RoundedCornerShape(50),
                     colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
                     onClick = {
-                        val active = publicNotes.filterNot { it.isTrashed }.toMutableList()
                         showEmptyPublicTrashDialog = false
                         scope.launch {
-                            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, active) }
-                            if (saved) publicNotes = active
-                            else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                            val saved = mutatePublicNotes { current -> current.filterNot { it.isTrashed } }
+                            if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
                         }
                     }
                 ) {
