@@ -61,7 +61,32 @@ data class VaultFileItem(
     var trashedAt: Long? = null
 )
 
+internal fun isSafeBlobFileName(name: String?): Boolean =
+    !name.isNullOrBlank() && name != "." && name != ".." &&
+        !name.contains('/') && !name.contains('\\') && !name.contains('\u0000')
+
 object StorageRepository {
+    internal fun resolveSafeBlobFile(context: Context, encryptedFileName: String?): File? {
+        if (!isSafeBlobFileName(encryptedFileName)) return null
+        return runCatching {
+            val blobDir = File(context.filesDir, "vault_blobs")
+            val candidate = File(blobDir, encryptedFileName!!)
+            candidate.canonicalFile.takeIf { it.parentFile == blobDir.canonicalFile }
+        }.getOrNull()
+    }
+
+    internal fun sanitizeVaultFileItem(item: VaultFileItem?): VaultFileItem? {
+        if (item == null || !isSafeBlobFileName(item.encryptedFileName) || item.mediaType == null) return null
+        return item.copy(
+            id = (item.id as String?).takeUnless { it.isNullOrBlank() } ?: UUID.randomUUID().toString(),
+            originalName = (item.originalName as String?).orEmpty(),
+            mimeType = (item.mimeType as String?).orEmpty(),
+            subFolder = (item.subFolder as String?).orEmpty().trim()
+                .let { if (it.isBlank() || it == "العام") "General" else it },
+            sizeBytes = item.sizeBytes.coerceAtLeast(0L),
+            addedAt = item.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+        )
+    }
     private val gson = Gson()
     private const val THIRTY_DAYS_MS = 30L * 24 * 60 * 60 * 1000L
 
@@ -141,7 +166,8 @@ object StorageRepository {
             drawingPathsJson = (note.drawingPathsJson as String?).orEmpty(),
             textDirection = if ((note.textDirection as String?) == "ltr") "ltr" else "rtl",
             isSecret = forceSecret ?: note.isSecret,
-            reminderTime = if (forceSecret == true) null else note.reminderTime
+            reminderTime = if (forceSecret == true) null else note.reminderTime,
+            updatedAt = note.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
         )
     }
 
@@ -154,11 +180,11 @@ object StorageRepository {
             return mutableListOf()
         }
         return try {
-            val type = object : TypeToken<MutableList<NoteItem>>() {}.type
-            val rawList: MutableList<NoteItem> = gson.fromJson(file.readText(Charsets.UTF_8), type)
+            val type = object : TypeToken<MutableList<NoteItem?>>() {}.type
+            val rawList: MutableList<NoteItem?> = gson.fromJson(file.readText(Charsets.UTF_8), type)
                 ?: throw IllegalStateException("Public notes file is empty or invalid")
             publicNotesUnreadable = false
-            val list = rawList.map { sanitizeNote(it, forceSecret = false) }.toMutableList()
+            val list = rawList.filterNotNull().map { sanitizeNote(it, forceSecret = false) }.toMutableList()
             val now = System.currentTimeMillis()
             var migrated = false
             list.forEach {
@@ -167,8 +193,8 @@ object StorageRepository {
                     migrated = true
                 }
             }
-            val expired = list.filter { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
-            val active = list.filterNot { it in expired }.toMutableList()
+            val (expired, activeRows) = list.partition { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
+            val active = activeRows.toMutableList()
             if (expired.isNotEmpty() || migrated) {
                 if (savePublicNotes(context, active)) {
                     active
@@ -206,9 +232,9 @@ object StorageRepository {
     fun importPublicNotesJson(context: Context, json: String): Boolean {
         if (json.isBlank()) return false
         return try {
-            val type = object : TypeToken<List<NoteItem>?>() {}.type
-            val importedRaw: List<NoteItem> = gson.fromJson<List<NoteItem>?>(json, type) ?: return false
-            val imported = importedRaw.map { sanitizeNote(it, forceSecret = false) }
+            val type = object : TypeToken<List<NoteItem?>?>() {}.type
+            val importedRaw: List<NoteItem?> = gson.fromJson<List<NoteItem?>?>(json, type) ?: return false
+            val imported = importedRaw.filterNotNull().map { sanitizeNote(it, forceSecret = false) }
             val current = loadPublicNotes(context)
             if (publicNotesUnreadable) return false
             val byId = current.associateBy { it.id }.toMutableMap()
@@ -237,12 +263,12 @@ object StorageRepository {
             val decryptedBytes = SecurityCrypto.decryptBytes(context, file.readBytes())
             val json = String(decryptedBytes, Charsets.UTF_8)
             val type = object : TypeToken<MutableList<NoteItem>>() {}.type
-            val rawList: MutableList<NoteItem> = gson.fromJson(json, type)
+            val rawList: MutableList<NoteItem?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Private notes index is empty or invalid")
-            val list = rawList.map { sanitizeNote(it, forceSecret = true) }.toMutableList()
+            val list = rawList.filterNotNull().map { sanitizeNote(it, forceSecret = true) }.toMutableList()
             val now = System.currentTimeMillis()
             secretNotesUnreadable = false
-            var migrated = rawList.any { it.reminderTime != null }
+            var migrated = rawList.filterNotNull().any { it.reminderTime != null }
             list.forEach {
                 if (it.isTrashed && it.trashedAt == null) {
                     it.trashedAt = now
@@ -288,26 +314,20 @@ object StorageRepository {
             return mutableListOf()
         }
         return try {
-            check(blobDir.exists() && blobDir.isDirectory && blobDir.canRead()) {
-                "Vault blob directory is not readable"
-            }
             val decryptedBytes = SecurityCrypto.decryptBytes(context, file.readBytes())
             val json = String(decryptedBytes, Charsets.UTF_8)
-            val type = object : TypeToken<MutableList<VaultFileItem>>() {}.type
-            val list: MutableList<VaultFileItem> = gson.fromJson(json, type)
+            val type = object : TypeToken<MutableList<VaultFileItem?>>() {}.type
+            val rawList: MutableList<VaultFileItem?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Vault index is empty or invalid")
-
-            // Keep every valid index record even if its blob is temporarily missing.
-            // Silently dropping records here could permanently lose the user's metadata.
-            list.forEach { item ->
-                val name = item.encryptedFileName
-                require(name.isNotBlank() && !name.contains('/') && !name.contains('\\')) {
-                    "Vault index contains an unsafe blob filename"
-                }
+            rawList.filterNotNull().forEach { item ->
+                require(isSafeBlobFileName(item.encryptedFileName)) { "Vault index contains an unsafe blob filename" }
             }
-
+            val list = rawList.mapNotNull { sanitizeVaultFileItem(it) }.toMutableList()
+            if (list.isNotEmpty()) check(blobDir.exists() && blobDir.isDirectory && blobDir.canRead()) {
+                "Vault blob directory is not readable"
+            }
             vaultIndexUnreadable = false
-            var needsResave = false
+            var needsResave = rawList.size != list.size
             val existingBlobs = list.toMutableList()
 
             existingBlobs.forEach {
@@ -325,12 +345,12 @@ object StorageRepository {
                 }
             }
 
-            val expired = existingBlobs.filter { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
-            val active = existingBlobs.filterNot { it in expired }.toMutableList()
+            val (expired, activeRows) = existingBlobs.partition { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
+            val active = activeRows.toMutableList()
 
             if (expired.isNotEmpty() || needsResave) {
                 if (saveVaultFiles(context, active)) {
-                    expired.forEach { File(blobDir, it.encryptedFileName).delete() }
+                    expired.forEach { resolveSafeBlobFile(context, it.encryptedFileName)?.delete() }
                     active
                 } else {
                     existingBlobs
@@ -374,22 +394,19 @@ object StorageRepository {
         }
         return try {
             val blobDir = File(context.filesDir, "vault_blobs")
-            check(blobDir.exists() && blobDir.isDirectory && blobDir.canRead()) {
-                "Vault blob directory is not readable"
-            }
             val json = String(
                 SecurityCrypto.decryptBytesForTransfer(key, file.readBytes()),
                 Charsets.UTF_8
             )
-            val type = object : TypeToken<MutableList<VaultFileItem>>() {}.type
-            val list: MutableList<VaultFileItem> = gson.fromJson(json, type)
+            val type = object : TypeToken<MutableList<VaultFileItem?>>() {}.type
+            val rawList: MutableList<VaultFileItem?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Vault index is empty or invalid")
-            list.forEach { item ->
-                require(item.encryptedFileName.isNotBlank() &&
-                    !item.encryptedFileName.contains('/') &&
-                    !item.encryptedFileName.contains('\\')) {
-                    "Vault index contains an unsafe blob filename"
-                }
+            rawList.filterNotNull().forEach { item ->
+                require(isSafeBlobFileName(item.encryptedFileName)) { "Vault index contains an unsafe blob filename" }
+            }
+            val list = rawList.mapNotNull { sanitizeVaultFileItem(it) }.toMutableList()
+            if (list.isNotEmpty()) check(blobDir.exists() && blobDir.isDirectory && blobDir.canRead()) {
+                "Vault blob directory is not readable"
             }
             list
         } catch (e: Exception) {
@@ -445,14 +462,14 @@ object StorageRepository {
         }
         return try {
             val json = String(SecurityCrypto.decryptBytes(context, file.readBytes()), Charsets.UTF_8)
-            val type = object : TypeToken<MutableList<String>>() {}.type
-            val folders: MutableList<String> = gson.fromJson(json, type)
+            val type = object : TypeToken<MutableList<String?>>() {}.type
+            val folders: MutableList<String?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Folder index is empty or invalid")
             unreadableFolderIndexes.remove(mediaType)
-            folders.map { if (it.trim() == "العام") "General" else it.trim() }
+            folders.filterNotNull().map { if (it.trim() == "العام") "General" else it.trim() }
                 .filter { it.isNotEmpty() }
                 .distinctBy { it.lowercase(Locale.ROOT) }
-                .toMutableList()
+                .toMutableList().apply { if (none { it == "General" }) add(0, "General") }
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository folder index read failed", e)
             unreadableFolderIndexes.add(mediaType)
@@ -468,7 +485,8 @@ object StorageRepository {
             val cleanList = folders
                 .map { if (it.trim() == "العام") "General" else it.trim() }
                 .filter { it.isNotEmpty() }
-                .distinctBy { it.lowercase(Locale.ROOT) }
+                 .distinctBy { it.lowercase(Locale.ROOT) }
+                .toMutableList().apply { if (none { it == "General" }) add(0, "General") }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(cleanList).toByteArray(Charsets.UTF_8))
             writeAtomically(context, target, encrypted)
         } catch (e: Exception) {
