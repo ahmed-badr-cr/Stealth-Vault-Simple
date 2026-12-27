@@ -441,7 +441,8 @@ class VaultTransferService : Service() {
             entry.itemId = item.id
             entry.state = "INDEXED"
             VaultTransferManager.writeJournal(journalFile, journal, key)
-            val originalDeleted = SecurityCrypto.deleteOriginalDocument(this, uri)
+            val originalExists = runCatching { DocumentFile.fromSingleUri(this, uri)?.exists() == true }.getOrDefault(false)
+            val originalDeleted = !originalExists || SecurityCrypto.deleteOriginalDocument(this, uri)
             if (!originalDeleted) originalsRemaining++
             entry.state = if (originalDeleted) "ORIGINAL_DELETED" else "INDEXED_ORIGINAL_REMAINS"
             VaultTransferManager.writeJournal(journalFile, journal, key)
@@ -556,8 +557,8 @@ class VaultTransferService : Service() {
                         VaultTransferManager.writeJournal(journalFile, journal, key)
                         completed++
                     }
+                    latestIndex = latestIndex.filterNot { it.id == item.id }.toMutableList()
                 }
-                latestIndex = latestIndex.filterNot { it.id == item.id }.toMutableList()
                 updateProgressNotification(completed, journal.entries.size)
             } catch (e: Exception) {
                 CrashReportManager.recordEvent(this, "Vault transfer export item failed", e)
@@ -568,6 +569,7 @@ class VaultTransferService : Service() {
                     entry.state = "FAILED"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                 }
+                updateProgressNotification(completed, journal.entries.size)
             }
         }
         return completed == journal.entries.size
