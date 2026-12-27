@@ -793,10 +793,14 @@ Box {
                                     }
                                 }
                             }
-AmoledCircleIconButton(onClick = { VaultThumbnailCache.clear(); SecurityCrypto.lockVaultSession(context); onExitVault() }, size = 38.dp, containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.45f)) {
+                            AmoledCircleIconButton(
+                                onClick = { VaultThumbnailCache.clear(); SecurityCrypto.lockVaultSession(context); onExitVault() },
+                                size = 38.dp,
+                                containerColor = AmoledPalette.DangerMuted,
+                                borderColor = AmoledPalette.Danger.copy(alpha = 0.45f)
+                            ) {
                                 Icon(Icons.Default.Lock, contentDescription = AppLanguage.text(context, "Lock vault", "قفل الخزنة"), tint = AmoledPalette.Danger, modifier = Modifier.size(20.dp))
                             }
-                        }
                             }
                         }
                     }
