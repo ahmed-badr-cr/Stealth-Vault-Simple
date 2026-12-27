@@ -687,9 +687,9 @@ fun NoteEditorScreen(
                             <style>
                                 html, body {
                                     min-height: 100%;
-                                    background-color: #121212;
-                                    color: #E0E0E0;
-                                    font-family: sans-serif;
+                                    background-color: #000000;
+                                    color: #F4F7FA;
+                                    caret-color: #38BDF8;\n                                    line-height: 1.6;\n                                    font-family: sans-serif;
                                     font-size: 16px;
                                     padding: 16px;
                                     margin: 0;
@@ -1117,7 +1117,7 @@ fun NoteEditorScreen(
                     ) {
                         Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = AmoledPalette.Success)
                         Spacer(Modifier.width(10.dp))
-                        Text(AppLanguage.text(context, "Choose from Gallery", "اختيار من المعرض"), color = Color.White)
+                        Text(AppLanguage.text(context, "Choose from Gallery", "اختيار من المعرض"), color = AmoledPalette.TextPrimary)
                     }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
@@ -1165,7 +1165,7 @@ fun NoteEditorScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showPrivatePdfWarning = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = Color.Gray)
+                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextMuted)
                 }
             }
         )
