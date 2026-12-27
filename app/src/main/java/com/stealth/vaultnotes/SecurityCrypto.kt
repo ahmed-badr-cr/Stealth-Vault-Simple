@@ -44,6 +44,7 @@ object SecurityCrypto {
     private var sessionGeneration = 0L
 
     private val sessionLock = Any()
+    @Volatile internal var onSessionLockedCallback: (() -> Unit)? = null
     private val transferKeys = ConcurrentHashMap<String, SecretKey>()
 
     /**
