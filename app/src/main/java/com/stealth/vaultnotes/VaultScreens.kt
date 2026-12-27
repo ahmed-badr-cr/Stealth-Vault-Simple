@@ -60,6 +60,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -71,6 +72,7 @@ import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
@@ -107,6 +109,36 @@ private fun displayFolderName(context: Context, folder: String): String =
 
 private fun isReservedGeneralFolderName(name: String): Boolean =
     name.equals("General", ignoreCase = true) || name == "العام" || name == "عام"
+
+private fun formatVaultFileSize(bytes: Long): String = when {
+    bytes < 1024L -> "${bytes.coerceAtLeast(0L)} B"
+    bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+    bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
+    else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+}
+
+@Composable
+private fun AmoledVaultEmptyState(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    message: String
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth().padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(
+            modifier = Modifier.size(72.dp).clip(RoundedCornerShape(24.dp))
+                .background(AmoledPalette.CardElevated)
+                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(24.dp)),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, contentDescription = null, tint = AmoledPalette.Accent, modifier = Modifier.size(32.dp))
+        }
+        Spacer(Modifier.height(14.dp))
+        Text(message, color = AmoledPalette.TextSecondary, fontSize = 14.sp, textAlign = TextAlign.Center)
+    }
+}
 
 class SafOpenMultipleDocumentsContract : ActivityResultContract<Array<String>, List<Uri>>() {
     override fun createIntent(context: Context, input: Array<String>): Intent {
@@ -861,6 +893,20 @@ fun SecretVaultScreen(
                                         selectedIds.clear()
                                     },
                                     label = { Text(displayFolderName(context, folder)) },
+                                    colors = FilterChipDefaults.filterChipColors(
+                                        containerColor = AmoledPalette.Card,
+                                        labelColor = AmoledPalette.TextSecondary,
+                                        selectedContainerColor = AmoledPalette.AccentMuted,
+                                        selectedLabelColor = AmoledPalette.Accent,
+                                        iconColor = AmoledPalette.TextSecondary,
+                                        selectedLeadingIconColor = AmoledPalette.Accent
+                                    ),
+                                    border = FilterChipDefaults.filterChipBorder(
+                                        enabled = true,
+                                        selected = isSelected,
+                                        borderColor = AmoledPalette.Border,
+                                        selectedBorderColor = AmoledPalette.Accent.copy(alpha = 0.5f)
+                                    ),
                                     leadingIcon = {
                                         if (coverItem != null) {
                                             VaultFolderCoverIcon(item = coverItem)
@@ -927,12 +973,10 @@ fun SecretVaultScreen(
                     }
 
                     if (displayedSecretNotes.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                if (showSecretTrash) AppLanguage.text(context, "Hidden notes trash is empty", "سلة محذوفات الملاحظات المخفية فارغة") else AppLanguage.text(context, "No hidden notes yet. Tap + to create one.", "لا توجد ملاحظات مخفية بعد. اضغط + لإنشاء واحدة."),
-                                color = AmoledPalette.TextSecondary
-                            )
-                        }
+                        AmoledVaultEmptyState(
+                            icon = if (showSecretTrash) Icons.Default.DeleteOutline else Icons.Default.NoteAdd,
+                            message = if (showSecretTrash) AppLanguage.text(context, "Hidden notes trash is empty", "سلة محذوفات الملاحظات المخفية فارغة") else AppLanguage.text(context, "No hidden notes yet. Tap + to create one.", "لا توجد ملاحظات مخفية بعد. اضغط + لإنشاء واحدة.")
+                        )
                     } else {
                         LazyColumn(
                             contentPadding = PaddingValues(bottom = 88.dp),
@@ -940,8 +984,10 @@ fun SecretVaultScreen(
                         ) {
                             items(displayedSecretNotes, key = { it.id }) { note ->
                                 Card(
+                                    shape = AmoledCardShape,
+                                    border = BorderStroke(1.dp, AmoledPalette.Border),
                                     colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card),
-                                    modifier = Modifier.fillMaxWidth()
+                                    modifier = Modifier.fillMaxWidth().clip(AmoledCardShape)
                                 ) {
                                     Row(Modifier.fillMaxWidth().padding(14.dp), verticalAlignment = Alignment.CenterVertically) {
                                         Column(
@@ -973,7 +1019,16 @@ fun SecretVaultScreen(
                                                     modifier = Modifier.weight(1f)
                                                 )
                                                 if (note.isPinned && !showSecretTrash) {
-                                                    Icon(Icons.Default.PushPin, AppLanguage.text(context, "Pinned", "مثبّتة"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(18.dp))
+                                                    Row(
+                                                        modifier = Modifier.clip(RoundedCornerShape(50))
+                                                            .background(AmoledPalette.PinAmber.copy(alpha = 0.12f))
+                                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                                        verticalAlignment = Alignment.CenterVertically
+                                                    ) {
+                                                        Icon(Icons.Default.PushPin, AppLanguage.text(context, "Pinned", "مثبّتة"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(13.dp))
+                                                        Spacer(Modifier.width(4.dp))
+                                                        Text(AppLanguage.text(context, "Pinned", "مثبّتة"), color = AmoledPalette.PinAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                                    }
                                                 }
                                             }
                                             Spacer(Modifier.height(4.dp))
@@ -986,17 +1041,43 @@ fun SecretVaultScreen(
                                             )
                                             Spacer(Modifier.height(6.dp))
                                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                                Text(dateFormatter.format(Date(note.updatedAt)), color = AmoledPalette.TextSecondary, fontSize = 12.sp)
+                                                val daysLeft = daysRemainingInTrash(note.trashedAt)
+                                                Text(
+                                                    dateFormatter.format(Date(note.updatedAt)) + if (showSecretTrash) AppLanguage.text(context, " • ${daysLeft}d left", " • متبقي $daysLeft يوم") else "",
+                                                    color = AmoledPalette.TextSecondary,
+                                                    fontSize = 12.sp
+                                                )
                                                 if (showSecretTrash) {
-                                                    val daysLeft = daysRemainingInTrash(note.trashedAt)
-                                                    Text(AppLanguage.text(context, "$daysLeft d left • Hold to restore", "متبقي $daysLeft يوم • اضغط مطولًا للاستعادة"), color = AmoledPalette.Accent, fontSize = 12.sp)
+                                                    Text(
+                                                        AppLanguage.text(context, "Restore", "استعادة"),
+                                                        color = AmoledPalette.Success,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.clip(RoundedCornerShape(50))
+                                                            .background(AmoledPalette.SuccessMuted)
+                                                            .clickable {
+                                                                val updated = secretNotes.map {
+                                                                    if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it
+                                                                }.toMutableList()
+                                                                scope.launch {
+                                                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated) }
+                                                                    if (saved) {
+                                                                        secretNotes = updated
+                                                                        Toast.makeText(context, AppLanguage.text(context, "Hidden note restored.", "تمت استعادة الملاحظة المخفية."), Toast.LENGTH_SHORT).show()
+                                                                    } else {
+                                                                        Toast.makeText(context, AppLanguage.text(context, "Could not restore hidden note.", "تعذّرت استعادة الملاحظة المخفية."), Toast.LENGTH_LONG).show()
+                                                                    }
+                                                                }
+                                                            }
+                                                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                                                    )
                                                 }
                                             }
                                         }
                                         if (showSecretTrash) {
                                             IconButton(onClick = {
                                                 pendingPermanentDeleteSecretNote = note
-                                            }) {
+                                            }, modifier = Modifier.size(36.dp).clip(CircleShape).background(AmoledPalette.DangerMuted)) {
                                                 Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger)
                                             }
                                         }
@@ -1008,12 +1089,15 @@ fun SecretVaultScreen(
                 } else {
                     // عرض الصور والفيديوهات والمستندات وسلة المهملات
                     if (filteredFiles.isEmpty()) {
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                            Text(
-                                if (currentTab == 4) AppLanguage.text(context, "Vault trash is empty", "سلة محذوفات الخزنة فارغة") else AppLanguage.text(context, "No encrypted files in '${displayFolderName(context, currentSubFolder)}' yet.", "لا توجد ملفات مشفّرة في '${displayFolderName(context, currentSubFolder)}' بعد."),
-                                color = AmoledPalette.TextSecondary
-                            )
-                        }
+                        AmoledVaultEmptyState(
+                            icon = when {
+                                currentTab == 4 -> Icons.Default.DeleteOutline
+                                currentTab == 0 -> Icons.Default.PhotoLibrary
+                                currentTab == 1 -> Icons.Default.VideoLibrary
+                                else -> Icons.Default.Description
+                            },
+                            message = if (currentTab == 4) AppLanguage.text(context, "Vault trash is empty", "سلة محذوفات الخزنة فارغة") else AppLanguage.text(context, "No encrypted files in '${displayFolderName(context, currentSubFolder)}' yet.", "لا توجد ملفات مشفّرة في '${displayFolderName(context, currentSubFolder)}' بعد.")
+                        )
                     } else {
                         if (isGridView) {
                             LazyVerticalGrid(
@@ -1029,7 +1113,7 @@ fun SecretVaultScreen(
                                         shape = RoundedCornerShape(18.dp),
                                         border = androidx.compose.foundation.BorderStroke(if (isSelected) 2.dp else 1.dp, if (isSelected) AmoledPalette.Accent else AmoledPalette.Border),
                                         colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card),
-                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f).combinedClickable(
+                                        modifier = Modifier.fillMaxWidth().aspectRatio(1f).clip(RoundedCornerShape(18.dp)).combinedClickable(
                                             onClick = {
                                                 if (selectedIds.isNotEmpty()) {
                                                     if (isSelected) selectedIds.remove(item.id) else selectedIds.add(item.id)
@@ -1051,23 +1135,24 @@ fun SecretVaultScreen(
                                         Box(Modifier.fillMaxSize()) {
                                             when (item.mediaType) {
                                                 VaultMediaType.PHOTO -> VaultPhotoThumbnail(item = item, modifier = Modifier.fillMaxSize())
-                                                VaultMediaType.VIDEO -> VaultVideoThumbnail(item = item, modifier = Modifier.fillMaxSize(), durationAtTop = true)
+                                                VaultMediaType.VIDEO -> VaultVideoThumbnail(item = item, modifier = Modifier.fillMaxSize(), durationAtTop = true, hideDurationBadge = isSelected)
                                                 VaultMediaType.DOCUMENT -> VaultDocumentThumbnail(item = item, modifier = Modifier.fillMaxSize())
                                             }
                                             if (isSelected) {
                                                 Icon(Icons.Default.CheckCircle, AppLanguage.text(context, "Selected", "محدد"), tint = AmoledPalette.Accent,
-                                                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp).size(26.dp))
+                                                    modifier = Modifier.align(Alignment.TopStart).padding(6.dp).size(26.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.78f)))
                                             }
                                             Column(
                                                 modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
-                                                    .background(AmoledPalette.Canvas.copy(alpha = 0.72f)).padding(horizontal = 8.dp, vertical = 5.dp)
+                                                    .background(Brush.verticalGradient(listOf(Color.Transparent, AmoledPalette.Canvas.copy(alpha = 0.88f))))
+                                                     .padding(start = 8.dp, end = 8.dp, top = 18.dp, bottom = 7.dp)
                                             ) {
                                                 Text(item.originalName, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.SemiBold,
                                                     fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
                                             Row(
-                                                modifier = Modifier.align(Alignment.TopEnd).padding(2.dp),
-                                                horizontalArrangement = Arrangement.End,
+                                                modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                     if (item.mediaType == VaultMediaType.PHOTO && !item.isTrashed) {
@@ -1081,7 +1166,7 @@ fun SecretVaultScreen(
                                                                 if (saved) vaultFiles = updated
                                                                 else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
                                                             }
-                                                        }, modifier = Modifier.size(30.dp)) {
+                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
                                                             Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"),
                                                                 tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary,
                                                                 modifier = Modifier.size(18.dp))
@@ -1130,8 +1215,10 @@ fun SecretVaultScreen(
                             items(filteredFiles, key = { it.id }) { item ->
                                 val isSelected = item.id in selectedIds
                                 Card(
+                                    shape = AmoledCardShape,
+                                    border = BorderStroke(1.dp, if (isSelected) AmoledPalette.Accent else AmoledPalette.Border),
                                     colors = CardDefaults.cardColors(containerColor = if (isSelected) AmoledPalette.AccentMuted else AmoledPalette.Card),
-                                    modifier = Modifier.fillMaxWidth().combinedClickable(
+                                    modifier = Modifier.fillMaxWidth().clip(AmoledCardShape).combinedClickable(
                                         onClick = {
                                             if (selectedIds.isNotEmpty()) {
                                                 if (isSelected) selectedIds.remove(item.id) else selectedIds.add(item.id)
@@ -1164,10 +1251,10 @@ fun SecretVaultScreen(
                                             Spacer(Modifier.width(12.dp))
                                             Column {
                                                 Text(item.originalName, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                val sizeKb = (item.sizeBytes / 1024L).coerceAtLeast(1L)
+                                                val formattedSize = formatVaultFileSize(item.sizeBytes)
                                                 val dateStr = dateFormatter.format(Date(item.addedAt))
                                                 val trashInfo = if (item.isTrashed) AppLanguage.text(context, " • ${daysRemainingInTrash(item.trashedAt)}d left", " • متبقي ${daysRemainingInTrash(item.trashedAt)} يوم") else ""
-                                                Text("$sizeKb KB • $dateStr$trashInfo", color = AmoledPalette.TextSecondary, fontSize = 12.sp)
+                                                Text("$formattedSize • $dateStr$trashInfo", color = AmoledPalette.TextSecondary, fontSize = 12.sp)
                                             }
                                         }
                                         Row {
@@ -1555,7 +1642,12 @@ private fun VaultPhotoThumbnail(item: VaultFileItem, modifier: Modifier = Modifi
 }
 
 @Composable
-private fun VaultVideoThumbnail(item: VaultFileItem, modifier: Modifier = Modifier.size(104.dp), durationAtTop: Boolean = false) {
+private fun VaultVideoThumbnail(
+    item: VaultFileItem,
+    modifier: Modifier = Modifier.size(104.dp),
+    durationAtTop: Boolean = false,
+    hideDurationBadge: Boolean = false
+) {
     val context = LocalContext.current
     val preview by produceState<Pair<Bitmap?, Long?>>(initialValue = null to null, key1 = item.id) {
         value = withContext(Dispatchers.IO) { decodeVaultVideoThumbnail(context, item, 480) }
@@ -1569,7 +1661,7 @@ private fun VaultVideoThumbnail(item: VaultFileItem, modifier: Modifier = Modifi
         }
         Icon(Icons.Default.PlayCircleFilled, AppLanguage.text(context, "Play video", "تشغيل الفيديو"), tint = AmoledPalette.TextPrimary,
             modifier = Modifier.align(Alignment.Center).size(32.dp))
-        if (duration != null && duration > 0L) {
+        if (!hideDurationBadge && duration != null && duration > 0L) {
             val totalSeconds = duration / 1000L
             val hours = totalSeconds / 3600L
             val minutes = (totalSeconds % 3600L) / 60L
