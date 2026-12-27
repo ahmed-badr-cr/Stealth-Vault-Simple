@@ -28,6 +28,11 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -56,16 +61,26 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -1736,6 +1751,9 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     var activePreview by remember { mutableStateOf<File?>(null) }
     var previewFailed by remember { mutableStateOf(false) }
     var playerLoadStartedAt by remember { mutableLongStateOf(0L) }
+    var photoScale by remember { mutableFloatStateOf(1f) }
+    var photoOffset by remember { mutableStateOf(Offset.Zero) }
+    var photoContainerSize by remember { mutableStateOf(IntSize.Zero) }
 
     // This is the only ExoPlayer instance owned by the media viewer.
     val exoPlayer = remember(context) {
@@ -1746,6 +1764,20 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
     val latestPreview = rememberUpdatedState(activePreview)
     val currentItemState = rememberUpdatedState(currentItem)
+    val lifecycleOwner = context as? LifecycleOwner
+
+    DisposableEffect(lifecycleOwner, exoPlayer) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) exoPlayer.pause()
+        }
+        lifecycleOwner?.lifecycle?.addObserver(observer)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(observer) }
+    }
+
+    LaunchedEffect(pagerState.currentPage) {
+        photoScale = 1f
+        photoOffset = Offset.Zero
+    }
 
     fun exitViewer() {
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -1893,7 +1925,8 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     Box(Modifier.fillMaxSize().background(AmoledPalette.Canvas)) {
         HorizontalPager(
             state = pagerState,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize(),
+            userScrollEnabled = photoScale <= 1.01f
         ) { page ->
             val item = items[page]
             val isCurrentPage = pagerState.currentPage == page
@@ -1914,13 +1947,54 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                     }
                 }
             } else if (item.mediaType == VaultMediaType.PHOTO) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().onSizeChanged { photoContainerSize = it }.clipToBounds(), contentAlignment = Alignment.Center) {
                     if (currentBitmap != null) {
                         Image(
                             bitmap = currentBitmap!!.asImageBitmap(),
                             contentDescription = item.originalName,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
+                                .graphicsLayer {
+                                    scaleX = photoScale
+                                    scaleY = photoScale
+                                    translationX = photoOffset.x
+                                    translationY = photoOffset.y
+                                }
+                                .pointerInput(item.id) {
+                                    detectTapGestures(onDoubleTap = {
+                                        if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
+                                        else { photoScale = 2.5f; photoOffset = Offset.Zero }
+                                    })
+                                }
+                                .pointerInput(item.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val zoomChange = event.calculateZoom()
+                                            val panChange = event.calculatePan()
+                                            val isMultiTouch = event.changes.size > 1
+                                            if (isMultiTouch || photoScale > 1.01f) {
+                                                val newScale = (photoScale * zoomChange).coerceIn(1f, 5f)
+                                                if (newScale <= 1.01f) {
+                                                    photoScale = 1f
+                                                    photoOffset = Offset.Zero
+                                                } else {
+                                                    val maxX = (photoContainerSize.width * (newScale - 1f)) / 2f
+                                                    val maxY = (photoContainerSize.height * (newScale - 1f)) / 2f
+                                                    photoScale = newScale
+                                                    photoOffset = Offset(
+                                                        (photoOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        (photoOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                }
+                                                if (isMultiTouch || (photoScale > 1.01f && panChange != Offset.Zero)) {
+                                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
+                                }
                         )
                     } else if (previewFailed) {
                         Text(
@@ -1964,8 +2038,11 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                         },
                         modifier = Modifier
                             .align(Alignment.TopEnd)
+                            .displayCutoutPadding()
                             .padding(16.dp)
-                            .background(Color(0x88000000), RoundedCornerShape(50))
+                            .clip(CircleShape)
+                            .background(AmoledPalette.Chrome.copy(alpha = 0.82f))
+                            .border(1.dp, AmoledPalette.Border, CircleShape)
                     ) {
                         Icon(
                             if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
@@ -1980,9 +2057,27 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 }
             }
         }
+        if (items.size > 1) {
+            Surface(
+                modifier = Modifier.align(Alignment.TopCenter).displayCutoutPadding().padding(top = 18.dp),
+                shape = RoundedCornerShape(50),
+                color = AmoledPalette.Chrome.copy(alpha = 0.82f),
+                border = BorderStroke(1.dp, AmoledPalette.Border)
+            ) {
+                Text(
+                    "${pagerState.currentPage + 1} / ${items.size}",
+                    color = AmoledPalette.TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                )
+            }
+        }
         IconButton(
             onClick = { exitViewer() },
-            modifier = Modifier.align(Alignment.TopStart).padding(16.dp).background(Color(0x88000000), RoundedCornerShape(50))
+            modifier = Modifier.align(Alignment.TopStart).displayCutoutPadding().padding(16.dp)
+                .clip(CircleShape).background(AmoledPalette.Chrome.copy(alpha = 0.82f))
+                .border(1.dp, AmoledPalette.Border, CircleShape)
         ) {
             Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary)
         }
@@ -2034,13 +2129,19 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
 
     Column(Modifier.fillMaxSize().background(AmoledPalette.Canvas)) {
         Row(
-            Modifier.fillMaxWidth().background(AmoledPalette.Card).padding(12.dp),
+            Modifier.fillMaxWidth().background(AmoledPalette.Chrome).statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(item.originalName, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
-            IconButton(onClick = onClose) { Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary) }
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card)
+                    .border(1.dp, AmoledPalette.Border, CircleShape)
+            ) { Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary) }
         }
+        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
         when {
             isDecrypting -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 CircularProgressIndicator(color = AmoledPalette.Accent)
@@ -2050,14 +2151,17 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
                 Text(
                     textContent!!,
                     color = AmoledPalette.TextPrimary,
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp)
+                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(16.dp)
                 )
             }
             isTextDocument -> Text(AppLanguage.text(context, "Unable to read this text document.", "تعذّرت قراءة هذا المستند النصي."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
-            pageCount > 0 -> LazyColumn(
-                Modifier.fillMaxSize().padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
+            pageCount > 0 -> {
+                val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 16.dp + navBarBottom),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
                 items(pageCount, key = { it }) { pageIndex ->
                     PdfPageImage(file = decryptedFile!!, pageIndex = pageIndex, renderMutex = renderMutex)
                 }
@@ -2070,8 +2174,8 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
 @Composable
 private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
     val context = LocalContext.current
-    val bitmap by produceState<Bitmap?>(initialValue = null, file, pageIndex) {
-        value = withContext(Dispatchers.IO) {
+    val renderResult by produceState<Pair<Bitmap?, Boolean>>(initialValue = null to false, file, pageIndex) {
+        val rendered = withContext(Dispatchers.IO) {
             renderMutex.withLock {
                 var descriptor: ParcelFileDescriptor? = null
                 var renderer: PdfRenderer? = null
@@ -2083,6 +2187,7 @@ private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
                         val width = (page.width * scale).toInt().coerceAtLeast(1)
                         val height = (page.height * scale).toInt().coerceAtLeast(1)
                         Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
+                            bmp.eraseColor(android.graphics.Color.WHITE)
                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         }
                     }
@@ -2094,7 +2199,10 @@ private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
                 }
             }
         }
+        value = rendered to true
     }
+    val bitmap = renderResult.first
+    val isFinished = renderResult.second
 
     if (bitmap != null) {
         Image(
@@ -2103,6 +2211,14 @@ private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
             contentScale = ContentScale.FillWidth,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(AmoledPalette.TextPrimary)
         )
+    } else if (isFinished) {
+        Box(
+            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(AmoledPalette.Card)
+                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(10.dp)).padding(20.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(AppLanguage.text(context, "Could not render page ${pageIndex + 1}.", "تعذّر عرض الصفحة ${pageIndex + 1}."), color = AmoledPalette.TextSecondary)
+        }
     } else {
         Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
             CircularProgressIndicator(color = AmoledPalette.Accent)
