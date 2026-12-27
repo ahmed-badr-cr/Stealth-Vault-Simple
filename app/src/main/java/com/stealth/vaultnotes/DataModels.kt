@@ -79,8 +79,8 @@ object StorageRepository {
         if (item == null || !isSafeBlobFileName(item.encryptedFileName) || item.mediaType == null) return null
         return item.copy(
             id = (item.id as String?).takeUnless { it.isNullOrBlank() } ?: UUID.randomUUID().toString(),
-            originalName = (item.originalName as String?).orEmpty(),
-            mimeType = (item.mimeType as String?).orEmpty(),
+            originalName = (item.originalName as String?).orEmpty().ifBlank { "Unnamed file" },
+            mimeType = (item.mimeType as String?).orEmpty().ifBlank { "application/octet-stream" },
             subFolder = (item.subFolder as String?).orEmpty().trim()
                 .let { if (it.isBlank() || it == "العام") "General" else it },
             sizeBytes = item.sizeBytes.coerceAtLeast(0L),
@@ -275,8 +275,8 @@ object StorageRepository {
                     migrated = true
                 }
             }
-            val expired = list.filter { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
-            val active = list.filterNot { it in expired }.toMutableList()
+            val (expired, activeRows) = list.partition { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
+            val active = activeRows.toMutableList()
             if (expired.isNotEmpty() || migrated) {
                 if (saveSecretNotes(context, active)) active else list
             } else {
@@ -482,7 +482,7 @@ object StorageRepository {
         if (mediaType in unreadableFolderIndexes) return false
         return try {
             val target = vaultFoldersFile(context, mediaType)
-            val cleanList = folders
+            val cleanList = folders.filterNotNull()
                 .map { if (it.trim() == "العام") "General" else it.trim() }
                 .filter { it.isNotEmpty() }
                  .distinctBy { it.lowercase(Locale.ROOT) }
