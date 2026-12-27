@@ -318,7 +318,7 @@ class VaultTransferService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID>
+        val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
         if (transferId.isNullOrBlank()) {
             stopSelf(startId)
             return START_NOT_STICKY
