@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.print.PrintAttributes
 import android.print.PrintManager
@@ -15,6 +17,7 @@ import android.util.Base64
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -63,6 +66,29 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
+private val EDITOR_WORD_SPLIT_REGEX = "\\s+".toRegex()
+
+private fun sanitizeEditorHtml(raw: String): String {
+    var safe = raw
+        .replace(Regex("""(?is)<script\b[^>]*>.*?</script\s*>"""), "")
+        .replace(Regex("""(?is)<iframe\b[^>]*>.*?</iframe\s*>"""), "")
+        .replace(Regex("""(?is)<object\b[^>]*>.*?</object\s*>"""), "")
+        .replace(Regex("""(?is)<embed\b[^>]*?/?>"""), "")
+        .replace(Regex("""(?is)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"""), "")
+    safe = safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*("|')\s*javascript:[^"']*\2"""), "$1=\"#\"")
+    return safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*javascript:[^\s>]+"""), "$1=\"#\"")
+}
+
+private fun formatReadingTime(context: Context, seconds: Int): String {
+    val value = seconds.coerceAtLeast(0)
+    if (value < 60) return AppLanguage.text(context, "~" + value + "s", "نحو " + value + "ث")
+    val minutes = value / 60
+    val remainder = value % 60
+    val english = if (remainder == 0) "~" + minutes + "m" else "~" + minutes + "m " + remainder + "s"
+    val arabic = if (remainder == 0) "نحو " + minutes + "د" else "نحو " + minutes + "د " + remainder + "ث"
+    return AppLanguage.text(context, english, arabic)
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,7 +99,8 @@ fun NoteEditorScreen(
     onSave: suspend (NoteItem) -> Unit,
     onBack: () -> Unit,
     isPrivateNote: Boolean = false,
-    discardIfEmpty: Boolean = false
+    discardIfEmpty: Boolean = false,
+    onPickerStateChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -93,6 +120,8 @@ fun NoteEditorScreen(
     var isItalicActive by remember(note.id) { mutableStateOf(false) }
     var isUnderlineActive by remember(note.id) { mutableStateOf(false) }
     var isBulletListActive by remember(note.id) { mutableStateOf(false) }
+    var isSaving by remember(note.id) { mutableStateOf(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var hasBeenPersisted by remember(note.id) { mutableStateOf(!discardIfEmpty) }
 
@@ -136,6 +165,7 @@ fun NoteEditorScreen(
     val galleryImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        onPickerStateChange(false)
         uri?.let {
             scope.launch {
                 var decodedBitmap: Bitmap? = null
@@ -151,9 +181,29 @@ fun NoteEditorScreen(
                             while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) {
                                 sample *= 2
                             }
-                            context.contentResolver.openInputStream(it)?.use { s ->
+                            val bitmap = context.contentResolver.openInputStream(it)?.use { s ->
                                 BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = sample })
                             }
+                            if (bitmap != null) {
+                                val orientation = context.contentResolver.openInputStream(it)?.use { exifStream ->
+                                    ExifInterface(exifStream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                                } ?: ExifInterface.ORIENTATION_NORMAL
+                                val matrix = Matrix()
+                                when (orientation) {
+                                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                                    ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.preScale(-1f, 1f); matrix.postRotate(90f) }
+                                    ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.preScale(-1f, 1f); matrix.postRotate(270f) }
+                                }
+                                if (!matrix.isIdentity) {
+                                    val oriented = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                                    if (oriented !== bitmap) bitmap.recycle()
+                                    oriented
+                                } else bitmap
+                            } else null
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -183,6 +233,7 @@ fun NoteEditorScreen(
     val cameraImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bitmap: Bitmap? ->
+        onPickerStateChange(false)
         if (bitmap != null) {
             encodeBitmapToBase64AndInsert(bitmap)
         }
@@ -215,7 +266,10 @@ fun NoteEditorScreen(
     }
 
     fun persistAndExit() {
+        if (isSaving) return
+        isSaving = true
         if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) {
+            isSaving = false
             onBack()
             return
         }
@@ -229,11 +283,37 @@ fun NoteEditorScreen(
                 throw e
             } catch (_: Exception) {
                 Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+            } finally {
+                isSaving = false
             }
         }
     }
 
+    fun saveInPlace() {
+        if (isSaving) return
+        isSaving = true
+        val persist: () -> Unit = {
+            scope.launch {
+                try {
+                    onSave(buildUpdatedNote())
+                    hasBeenPersisted = true
+                    Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+                } finally {
+                    isSaving = false
+                }
+            }
+        }
+        val editorView = webViewRef
+        if (editorView == null) persist()
+        else editorView.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges(); true;") { persist() }
+    }
+
     fun saveAndExit() {
+        if (isSaving) return
         val editorView = webViewRef
         if (editorView == null) {
             persistAndExit()
@@ -259,6 +339,7 @@ fun NoteEditorScreen(
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .take(80)
 
+        onPickerStateChange(true)
         editorView.evaluateJavascript(
             """
             (function() {
@@ -273,6 +354,8 @@ fun NoteEditorScreen(
                     '@media print {' +
                     'html, body { background: #ffffff !important; color: #111111 !important; padding: 0 !important; margin: 0 !important; min-height: 0 !important; }' +
                     '#editor { background: #ffffff !important; color: #111111 !important; min-height: 0 !important; outline: none !important; }' +
+                    'font[color="#F4F7FA" i], span[style*="#f4f7fa" i], span[style*="244, 247, 250"] { color: #111111 !important; }' +
+                    '#editor * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
                     'img { max-width: 100% !important; height: auto !important; break-inside: avoid; }' +
                     '.todo-item { break-inside: avoid; }' +
                     '}';
@@ -292,6 +375,7 @@ fun NoteEditorScreen(
                     .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
                     .build()
 
+                onPickerStateChange(true)
                 printManager.print(
                     printTitle,
                     editorView.createPrintDocumentAdapter(printTitle),
@@ -303,7 +387,9 @@ fun NoteEditorScreen(
                     Toast.LENGTH_LONG
                 ).show()
             } catch (error: Exception) {
-                Log.e("StealthVaultPDF", "Failed to start A4 PDF export", error)
+                onPickerStateChange(false)
+                Log.e("NotesPrint", "Failed to start A4 PDF export", error)
+                CrashReportManager.recordEvent(context, "PDF print export failed", error)
                 val message = AppLanguage.text(
                     context,
                     "Could not prepare the PDF for printing. Please try again.",
@@ -317,7 +403,7 @@ fun NoteEditorScreen(
     // Save the note automatically when the device back button is pressed.
     BackHandler { saveAndExit() }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(note.id) {
         onDispose {
             webViewRef?.removeJavascriptInterface("AndroidBridge")
             webViewRef?.destroy()
@@ -328,10 +414,11 @@ fun NoteEditorScreen(
     // Preserve the current note before the activity is paused (for example, when
     // opening a file picker or leaving the app). This is especially important
     // because the vault locks and removes its editor when sent to the background.
-    val hostActivity = context as? ComponentActivity
     val saveDraftOnPause by rememberUpdatedState {
+        if (isSaving || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
+        webViewRef?.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges();", null)
         if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
-            hostActivity?.lifecycleScope?.launch(NonCancellable) {
+            activity.lifecycleScope.launch(NonCancellable) {
                 try {
                     onSave(buildUpdatedNote())
                     hasBeenPersisted = true
@@ -343,17 +430,21 @@ fun NoteEditorScreen(
             }
         }
     }
-    DisposableEffect(hostActivity, note.id) {
+    DisposableEffect(activity, note.id) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) saveDraftOnPause()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> saveDraftOnPause()
+                Lifecycle.Event.ON_RESUME -> onPickerStateChange(false)
+                else -> Unit
+            }
         }
-        hostActivity?.lifecycle?.addObserver(observer)
-        onDispose { hostActivity?.lifecycle?.removeObserver(observer) }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
     val wordCount = remember(plainText) {
         val clean = plainText.trim()
-        if (clean.isEmpty()) 0 else clean.split("\\s+".toRegex()).size
+        if (clean.isEmpty()) 0 else clean.split(EDITOR_WORD_SPLIT_REGEX).size
     }
     val charCount = remember(plainText) { plainText.length }
     val readingTimeSec = remember(wordCount) {
@@ -614,7 +705,7 @@ fun NoteEditorScreen(
                     )
                     Text("  ·  ", color = AmoledPalette.TextMuted, fontSize = 11.sp)
                     Text(
-                        AppLanguage.text(context, "Reading: ~${readingTimeSec}s", "القراءة: نحو ${readingTimeSec}ث"),
+                        AppLanguage.text(context, "Reading: ${formatReadingTime(context, readingTimeSec)}", "القراءة: ${formatReadingTime(context, readingTimeSec)}"),
                         color = AmoledPalette.TextMuted, fontSize = 11.sp
                     )
                 }
@@ -640,7 +731,11 @@ fun NoteEditorScreen(
                         settings.blockNetworkLoads = true
                         settings.blockNetworkImage = true
                         setBackgroundColor(android.graphics.Color.BLACK)
-                        webViewClient = WebViewClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                            @Suppress("DEPRECATION")
+                            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+                        }
 
                         val editorWebView = this
                         addJavascriptInterface(object {
@@ -648,7 +743,7 @@ fun NoteEditorScreen(
                             fun onContentChanged(html: String, text: String) {
                                 latestHtml.set(html)
                                 latestPlainText.set(text)
-                                Handler(Looper.getMainLooper()).post {
+                                mainHandler.post {
                                     htmlContent = html
                                     plainText = text
                                 }
@@ -656,7 +751,7 @@ fun NoteEditorScreen(
 
                             @JavascriptInterface
                             fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, bulletList: Boolean, align: String, fontSize: Int) {
-                                Handler(Looper.getMainLooper()).post {
+                                mainHandler.post {
                                     isBoldActive = bold
                                     isItalicActive = italic
                                     isUnderlineActive = underline
@@ -668,7 +763,7 @@ fun NoteEditorScreen(
 
                             @JavascriptInterface
                             fun requestKeyboard() {
-                                Handler(Looper.getMainLooper()).post {
+                                mainHandler.post {
                                     editorWebView.requestFocus()
                                     val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                                     imm.showSoftInput(editorWebView, InputMethodManager.SHOW_IMPLICIT)
@@ -677,7 +772,7 @@ fun NoteEditorScreen(
                         }, "AndroidBridge")
 
                         val initialBase64 = Base64.encodeToString(
-                            note.htmlContent.toByteArray(Charsets.UTF_8),
+                            sanitizeEditorHtml(note.htmlContent).toByteArray(Charsets.UTF_8),
                             Base64.NO_WRAP
                         )
 
@@ -1117,6 +1212,7 @@ fun NoteEditorScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated),
                         onClick = {
                             showImageSourceDialog = false
+                            onPickerStateChange(true)
                             galleryImageLauncher.launch(arrayOf("image/*"))
                         }
                     ) {
@@ -1129,6 +1225,7 @@ fun NoteEditorScreen(
                         colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C)),
                         onClick = {
                             showImageSourceDialog = false
+                            onPickerStateChange(true)
                             cameraImageLauncher.launch(null)
                         }
                     ) {
