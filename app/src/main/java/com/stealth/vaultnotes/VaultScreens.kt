@@ -74,6 +74,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -623,12 +624,8 @@ fun SecretVaultScreen(
                     ),
                     navigationIcon = {
                         if (selectedIds.isNotEmpty()) {
-                            IconButton(
-                                onClick = { selectedIds.clear() },
-                                modifier = Modifier.padding(start = 8.dp).size(38.dp).clip(CircleShape)
-                                    .background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape)
-                            ) {
-                                Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Clear selection", "إلغاء التحديد"), tint = AmoledPalette.TextPrimary)
+                            AmoledCircleIconButton(onClick = { selectedIds.clear() }, modifier = Modifier.padding(start = 8.dp), size = 38.dp) {
+                                Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Clear selection", "إلغاء التحديد"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
                             }
                         }
                     },
@@ -649,9 +646,10 @@ fun SecretVaultScreen(
                     },
                     actions = {
                         if (selectedIds.isNotEmpty()) {
+                            Row(modifier = Modifier.padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (filteredFiles.isNotEmpty()) {
                                 val allVisibleSelected = filteredFiles.all { it.id in selectedIds }
-                                IconButton(onClick = {
+                                AmoledCircleIconButton(onClick = {
                                     if (allVisibleSelected) {
                                         selectedIds.removeAll(filteredFiles.map { it.id }.toSet())
                                     } else {
@@ -659,12 +657,12 @@ fun SecretVaultScreen(
                                             if (item.id !in selectedIds) selectedIds.add(item.id)
                                         }
                                     }
-                                }) {
-                                    Icon(Icons.Default.SelectAll, contentDescription = if (allVisibleSelected) AppLanguage.text(context, "Deselect all visible", "إلغاء تحديد الكل") else AppLanguage.text(context, "Select all visible", "تحديد الكل"), tint = AmoledPalette.TextPrimary)
+                                }, size = 36.dp) {
+                                    Icon(Icons.Default.SelectAll, contentDescription = if (allVisibleSelected) AppLanguage.text(context, "Deselect all visible", "إلغاء تحديد الكل") else AppLanguage.text(context, "Select all visible", "تحديد الكل"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
                                 }
                             }
                             if (currentTab == 4) {
-                                IconButton(onClick = {
+                                AmoledCircleIconButton(onClick = {
                                     val updated = vaultFiles.map { if (it.id in selectedIds) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
                                     scope.launch {
                                         val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
@@ -674,22 +672,22 @@ fun SecretVaultScreen(
                                             Toast.makeText(context, AppLanguage.text(context, "Restored to vault ✅", "تمت الاستعادة إلى الخزنة ✅"), Toast.LENGTH_SHORT).show()
                                         } else Toast.makeText(context, AppLanguage.text(context, "Could not restore files to vault.", "تعذّرت استعادة الملفات إلى الخزنة."), Toast.LENGTH_LONG).show()
                                     }
-                                }) {
-                                    Icon(Icons.Default.Restore, contentDescription = AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent)
+                                }, size = 36.dp) {
+                                    Icon(Icons.Default.Restore, contentDescription = AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
                                 }
                             } else {
-                                IconButton(onClick = { showMoveFolderDialog = true }) {
-                                    Icon(Icons.Default.DriveFileMove, contentDescription = AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), tint = AmoledPalette.PinAmber)
+                                AmoledCircleIconButton(onClick = { showMoveFolderDialog = true }, size = 36.dp) {
+                                    Icon(Icons.Default.DriveFileMove, contentDescription = AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(19.dp))
                                 }
                             }
-                            IconButton(onClick = {
+                            AmoledCircleIconButton(onClick = {
                                 pendingRestoreItems = vaultFiles.filter { it.id in selectedIds }
                                 onPickerStateChange(true)
                                 launchRestorePicker()
-                            }) {
-                                Icon(Icons.Default.Unarchive, contentDescription = AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent)
+                            }, size = 36.dp) {
+                                Icon(Icons.Default.Unarchive, contentDescription = AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
                             }
-                            IconButton(onClick = {
+                            AmoledCircleIconButton(onClick = {
                                 if (currentTab == 4) {
                                     pendingPermanentDeleteFiles = vaultFiles.filter { it.id in selectedIds }
                                 } else {
@@ -700,31 +698,26 @@ fun SecretVaultScreen(
                                         else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
                                     }
                                 }
-                            }) {
+                            }, size = 36.dp, containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.45f)) {
                                 Icon(
                                     if (currentTab == 4) Icons.Default.DeleteForever else Icons.Default.Delete,
                                     contentDescription = if (currentTab == 4) AppLanguage.text(context, "Delete permanently", "حذف نهائي") else AppLanguage.text(context, "Move to trash", "نقل إلى سلة المحذوفات"),
-                                    tint = AmoledPalette.Danger
-                                )
+                                    tint = AmoledPalette.Danger,
+                                    modifier = Modifier.size(19.dp))
+                            }
                             }
                         } else {
+                            Row(modifier = Modifier.padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (currentTab in 0..2 || currentTab == 4) {
-                                IconButton(
-                                    onClick = { isGridView = !isGridView; vaultViewPrefs.edit().putBoolean("grid_view", isGridView).apply() },
-                                    modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape)
-                                ) {
+                                AmoledCircleIconButton(onClick = { isGridView = !isGridView; vaultViewPrefs.edit().putBoolean("grid_view", isGridView).apply() }, size = 38.dp) {
                                     Icon(if (isGridView) Icons.Default.ViewList else Icons.Default.GridView,
                                         contentDescription = if (isGridView) AppLanguage.text(context, "List view", "عرض القائمة") else AppLanguage.text(context, "Grid view", "عرض الشبكة"),
-                                        tint = AmoledPalette.TextPrimary)
+                                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
                                 }
                             }
-                            Spacer(Modifier.width(6.dp))
-                            Box {
-                                IconButton(
-                                    onClick = { showVaultOverflowMenu = true },
-                                    modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape)
-                                ) {
-                                    Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary)
+Box {
+                                AmoledCircleIconButton(onClick = { showVaultOverflowMenu = true }, size = 38.dp) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
                                 }
                                 MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
                                     DropdownMenu(
@@ -800,15 +793,15 @@ fun SecretVaultScreen(
                                     }
                                 }
                             }
-                            Spacer(Modifier.width(6.dp))
-                            IconButton(
+                            AmoledCircleIconButton(
                                 onClick = { VaultThumbnailCache.clear(); SecurityCrypto.lockVaultSession(context); onExitVault() },
-                                modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.DangerMuted)
-                                    .border(1.dp, AmoledPalette.Danger.copy(alpha = 0.45f), CircleShape)
+                                size = 38.dp,
+                                containerColor = AmoledPalette.DangerMuted,
+                                borderColor = AmoledPalette.Danger.copy(alpha = 0.45f)
                             ) {
-                                Icon(Icons.Default.Lock, contentDescription = AppLanguage.text(context, "Lock vault", "قفل الخزنة"), tint = AmoledPalette.Danger)
+                                Icon(Icons.Default.Lock, contentDescription = AppLanguage.text(context, "Lock vault", "قفل الخزنة"), tint = AmoledPalette.Danger, modifier = Modifier.size(20.dp))
                             }
-                            Spacer(Modifier.width(8.dp))
+                            }
                         }
                     }
                 )
@@ -924,9 +917,10 @@ fun SecretVaultScreen(
                                 vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder && it.isAlbumCover }
                                     ?: vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder }
                             } else null
-                            Row(verticalAlignment = Alignment.CenterVertically) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 FilterChip(
                                     selected = isSelected,
+                                    shape = RoundedCornerShape(50),
                                     onClick = {
                                         currentSubFolder = folder
                                         selectedIds.clear()
@@ -955,13 +949,10 @@ fun SecretVaultScreen(
                                     }
                                 )
                                 if (isSelected && folder != "General") {
-                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
-                                        folderBeingRenamed = folder
-                                        showRenameFolderDialog = true
-                                    }) {
-                                        Icon(Icons.Default.Edit, contentDescription = AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), tint = AmoledPalette.Accent, modifier = Modifier.size(18.dp))
+                                    AmoledCircleIconButton(onClick = { folderBeingRenamed = folder; showRenameFolderDialog = true }, size = 32.dp, containerColor = AmoledPalette.AccentMuted, borderColor = AmoledPalette.Accent.copy(alpha = 0.45f)) {
+                                        Icon(Icons.Default.Edit, contentDescription = AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), tint = AmoledPalette.Accent, modifier = Modifier.size(16.dp))
                                     }
-                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
+                                    AmoledCircleIconButton(onClick = {
                                         val hasActiveFiles = vaultFiles.any { !it.isTrashed && it.mediaType == currentMediaType && it.subFolder == folder }
                                         if (hasActiveFiles) {
                                             Toast.makeText(context, AppLanguage.text(context, "Move or delete active files in '${displayFolderName(context, folder)}' first.", "انقل الملفات النشطة في '${displayFolderName(context, folder)}' أو احذفها أولًا."), Toast.LENGTH_SHORT).show()
@@ -981,15 +972,16 @@ fun SecretVaultScreen(
                                                 currentSubFolder = "General"
                                             } else Toast.makeText(context, AppLanguage.text(context, "Could not delete folder.", "تعذّر حذف المجلد."), Toast.LENGTH_LONG).show()
                                         }
-                                    }) {
-                                        Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Delete folder", "حذف المجلد"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
+                                    }, size = 32.dp, containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.45f)) {
+                                        Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Delete folder", "حذف المجلد"), tint = AmoledPalette.Danger, modifier = Modifier.size(16.dp))
                                     }
                                 }
                             }
                         }
                         item {
-                            IconButton(onClick = { showNewFolderDialog = true }) {
-                                Icon(Icons.Default.CreateNewFolder, AppLanguage.text(context, "New album / subfolder", "ألبوم / مجلد فرعي جديد"), tint = AmoledPalette.Accent)
+                            Row(modifier = Modifier.height(32.dp).clip(RoundedCornerShape(50)).background(AmoledPalette.AccentMuted).border(1.dp, AmoledPalette.Accent.copy(alpha = 0.45f), RoundedCornerShape(50)).clickable(role = Role.Button, onClick = { showNewFolderDialog = true }).padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                Icon(Icons.Default.CreateNewFolder, contentDescription = AppLanguage.text(context, "New album / subfolder", "ألبوم / مجلد فرعي جديد"), tint = AmoledPalette.Accent, modifier = Modifier.size(16.dp))
+                                Text(AppLanguage.text(context, "New", "جديد"), color = AmoledPalette.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             }
                         }
                     }
@@ -1114,10 +1106,10 @@ fun SecretVaultScreen(
                                             }
                                         }
                                         if (showSecretTrash) {
-                                            IconButton(onClick = {
+                                            AmoledCircleIconButton(onClick = {
                                                 pendingPermanentDeleteSecretNote = note
-                                            }, modifier = Modifier.size(36.dp).clip(CircleShape).background(AmoledPalette.DangerMuted)) {
-                                                Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger)
+                                            }, size = 36.dp, containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)) {
+                                                Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
                                             }
                                         }
                                     }
@@ -1191,11 +1183,11 @@ fun SecretVaultScreen(
                                             }
                                             Row(
                                                 modifier = Modifier.align(Alignment.TopEnd).padding(6.dp),
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
                                                     if (item.mediaType == VaultMediaType.PHOTO && !item.isTrashed) {
-                                                        IconButton(onClick = {
+                                                        AmoledCircleIconButton(onClick = {
                                                             val updated = vaultFiles.map {
                                                                 if (it.mediaType == item.mediaType && it.subFolder == item.subFolder && !it.isTrashed)
                                                                     it.copy(isAlbumCover = (it.id == item.id)) else it
@@ -1205,14 +1197,14 @@ fun SecretVaultScreen(
                                                                 if (saved) vaultFiles = updated
                                                                 else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
                                                             }
-                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
+                                                        }, size = 32.dp, containerColor = AmoledPalette.Canvas.copy(alpha = 0.78f), borderColor = AmoledPalette.Border) {
                                                             Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"),
                                                                 tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary,
-                                                                modifier = Modifier.size(18.dp))
+                                                                modifier = Modifier.size(17.dp))
                                                         }
                                                     }
                                                     if (item.isTrashed) {
-                                                        IconButton(onClick = {
+                                                        AmoledCircleIconButton(onClick = {
                                                             val updated = vaultFiles.map {
                                                                 if (it.id == item.id) it.copy(isTrashed = false, trashedAt = null) else it
                                                             }.toMutableList()
@@ -1221,24 +1213,24 @@ fun SecretVaultScreen(
                                                                 if (saved) vaultFiles = updated
                                                                 else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
                                                             }
-                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
+                                                        }, size = 32.dp, containerColor = AmoledPalette.Canvas.copy(alpha = 0.78f), borderColor = AmoledPalette.Border) {
                                                             Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent,
-                                                                modifier = Modifier.size(18.dp))
+                                                                modifier = Modifier.size(17.dp))
                                                         }
-                                                        IconButton(onClick = {
+                                                        AmoledCircleIconButton(onClick = {
                                                             pendingPermanentDeleteFiles = listOf(item)
-                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
+                                                        }, size = 32.dp, containerColor = AmoledPalette.Canvas.copy(alpha = 0.78f), borderColor = AmoledPalette.Border) {
                                                             Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger,
-                                                                modifier = Modifier.size(18.dp))
+                                                                modifier = Modifier.size(17.dp))
                                                         }
                                                     } else {
-                                                        IconButton(onClick = {
+                                                        AmoledCircleIconButton(onClick = {
                                                             pendingRestoreItems = listOf(item)
                                                             onPickerStateChange(true)
                                                             launchRestorePicker()
-                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
+                                                        }, size = 32.dp, containerColor = AmoledPalette.Canvas.copy(alpha = 0.78f), borderColor = AmoledPalette.Border) {
                                                             Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent,
-                                                                modifier = Modifier.size(18.dp))
+                                                                modifier = Modifier.size(17.dp))
                                                         }
                                                     }
                                                 }
@@ -1296,9 +1288,9 @@ fun SecretVaultScreen(
                                                 Text("$formattedSize • $dateStr$trashInfo", color = AmoledPalette.TextSecondary, fontSize = 12.sp)
                                             }
                                         }
-                                        Row {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                             if (item.mediaType == VaultMediaType.PHOTO && !item.isTrashed) {
-                                                IconButton(onClick = {
+                                                AmoledCircleIconButton(onClick = {
                                                     val updated = vaultFiles.map {
                                                         if (it.mediaType == item.mediaType && it.subFolder == item.subFolder && !it.isTrashed)
                                                             it.copy(isAlbumCover = (it.id == item.id)) else it
@@ -1310,12 +1302,12 @@ fun SecretVaultScreen(
                                                             Toast.makeText(context, AppLanguage.text(context, "Album cover set 🖼️", "تم تعيين غلاف الألبوم 🖼️"), Toast.LENGTH_SHORT).show()
                                                         } else Toast.makeText(context, AppLanguage.text(context, "Could not update album cover.", "تعذّر تحديث غلاف الألبوم."), Toast.LENGTH_LONG).show()
                                                     }
-                                                }) {
-                                                    Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextSecondary)
+                                                }, size = 34.dp, containerColor = AmoledPalette.CardElevated, borderColor = AmoledPalette.Border) {
+                                                    Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextSecondary, modifier = Modifier.size(18.dp))
                                                 }
                                             }
                                             if (item.isTrashed) {
-                                                IconButton(onClick = {
+                                                AmoledCircleIconButton(onClick = {
                                                     val updated = vaultFiles.map {
                                                         if (it.id == item.id) it.copy(isTrashed = false, trashedAt = null) else it
                                                     }.toMutableList()
@@ -1324,17 +1316,17 @@ fun SecretVaultScreen(
                                                         if (saved) vaultFiles = updated
                                                         else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
                                                     }
-                                                }) { Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent) }
-                                                IconButton(onClick = {
+                                                }, size = 34.dp, containerColor = AmoledPalette.CardElevated, borderColor = AmoledPalette.Border) { Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent, modifier = Modifier.size(18.dp)) }
+                                                AmoledCircleIconButton(onClick = {
                                                     pendingPermanentDeleteFiles = listOf(item)
-                                                }) { Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger) }
+                                                }, size = 34.dp, containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)) { Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp)) }
                                             } else {
                                                 // زر إلغاء الإخفاء واسترجاع الملف للهاتف
-                                                IconButton(onClick = {
+                                                AmoledCircleIconButton(onClick = {
                                                     pendingRestoreItems = listOf(item)
                                                     onPickerStateChange(true)
                                                     launchRestorePicker()
-                                                }) { Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Unhide / Restore to device", "إلغاء الإخفاء / استعادة إلى الجهاز"), tint = AmoledPalette.Accent) }
+                                                }, size = 34.dp, containerColor = AmoledPalette.CardElevated, borderColor = AmoledPalette.Border) { Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Unhide / Restore to device", "إلغاء الإخفاء / استعادة إلى الجهاز"), tint = AmoledPalette.Accent, modifier = Modifier.size(18.dp)) }
                                             }
                                         }
                                     }
@@ -2411,28 +2403,19 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                         }
                     )
                     // زر ملء الشاشة وتدوير العرض للفيديو
-                    IconButton(
-                        onClick = {
+                    AmoledCircleIconButton(onClick = {
                             isFullscreenLandscape = !isFullscreenLandscape
                             activity?.requestedOrientation = if (isFullscreenLandscape) {
                                 ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                             } else {
                                 ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                             }
-                        },
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .displayCutoutPadding()
-                            .padding(16.dp)
-                            .clip(CircleShape)
-                            .background(AmoledPalette.Chrome.copy(alpha = 0.82f))
-                            .border(1.dp, AmoledPalette.Border, CircleShape)
-                    ) {
+                        }, size = 42.dp, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
                         Icon(
                             if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
                             contentDescription = AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
-                            tint = AmoledPalette.TextPrimary
-                        )
+                            tint = AmoledPalette.TextPrimary,
+                            modifier = Modifier.size(22.dp))
                     }
                 }
             } else {
@@ -2457,13 +2440,8 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 )
             }
         }
-        IconButton(
-            onClick = { exitViewer() },
-            modifier = Modifier.align(Alignment.TopStart).displayCutoutPadding().padding(16.dp)
-                .clip(CircleShape).background(AmoledPalette.Chrome.copy(alpha = 0.82f))
-                .border(1.dp, AmoledPalette.Border, CircleShape)
-        ) {
-            Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary)
+        AmoledCircleIconButton(onClick = { exitViewer() }, size = 42.dp, modifier = Modifier.align(Alignment.TopStart).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+            Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
         }
     }
 }
@@ -2519,11 +2497,10 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(item.originalName, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card)
-                    .border(1.dp, AmoledPalette.Border, CircleShape)
-            ) { Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary) }
+            Spacer(Modifier.width(8.dp))
+            AmoledCircleIconButton(onClick = onClose, size = 38.dp) {
+                Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
+            }
         }
         HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
         when {

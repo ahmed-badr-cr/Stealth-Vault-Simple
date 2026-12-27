@@ -550,14 +550,11 @@ fun StealthNotesApp(
                         )
                     }
                     Box {
-                        IconButton(
+                        AmoledCircleIconButton(
                             onClick = { showOverflowMenu = true },
-                            modifier = Modifier
-                                .size(44.dp)
-                                .background(AmoledPalette.Card, RoundedCornerShape(50))
-                                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(50))
+                            size = 42.dp
                         ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary)
+                            Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
                         }
                         MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
                             DropdownMenu(
@@ -948,11 +945,11 @@ fun StealthNotesApp(
                                 }
                                 if (inTrash) {
                                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                                        IconButton(
+                                        AmoledCircleIconButton(
                                             onClick = { notePendingPermanentDelete = note },
-                                            modifier = Modifier
-                                                .size(36.dp)
-                                                .background(AmoledPalette.DangerMuted, RoundedCornerShape(50))
+                                            size = 36.dp,
+                                            containerColor = AmoledPalette.DangerMuted,
+                                            borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)
                                         ) {
                                             Icon(Icons.Default.DeleteForever, contentDescription = AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
                                         }
