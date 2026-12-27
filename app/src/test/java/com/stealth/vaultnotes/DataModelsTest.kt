@@ -173,6 +173,20 @@ class DataModelsTest {
     }
 
     @Test
+    fun sanitizeVaultFileItem_repairsBlankMetadata() {
+        val raw = Gson().fromJson(
+            """{"id":" ","originalName":" ","encryptedFileName":"safe.jpg","mimeType":" ","mediaType":"PHOTO","sizeBytes":1,"addedAt":1,"subFolder":" "}""",
+            VaultFileItem::class.java
+        )
+        val clean = StorageRepository.sanitizeVaultFileItem(raw)
+        assertNotNull(clean)
+        assertTrue(clean!!.id.isNotBlank())
+        assertEquals("Unnamed file", clean.originalName)
+        assertEquals("application/octet-stream", clean.mimeType)
+        assertEquals("General", clean.subFolder)
+    }
+
+    @Test
     fun sanitizeVaultFileItem_rejectsUnsafeBlobNameAndNullMediaType() {
         val unsafe = Gson().fromJson("""{"encryptedFileName":"../escape","mediaType":"PHOTO"}""", VaultFileItem::class.java)
         val missingType = Gson().fromJson("""{"encryptedFileName":"safe.jpg","mediaType":null}""", VaultFileItem::class.java)
@@ -182,7 +196,9 @@ class DataModelsTest {
 
     @Test
     fun sanitizeNote_nonPositiveUpdatedAtBecomesPositive() {
-        val raw = Gson().fromJson("""{"updatedAt":0}""", NoteItem::class.java)
-        assertTrue(StorageRepository.sanitizeNote(raw).updatedAt > 0L)
+        listOf(0L, -1L).forEach { timestamp ->
+            val raw = Gson().fromJson("""{"updatedAt":$timestamp}""", NoteItem::class.java)
+            assertTrue(StorageRepository.sanitizeNote(raw).updatedAt > 0L)
+        }
     }
 }
