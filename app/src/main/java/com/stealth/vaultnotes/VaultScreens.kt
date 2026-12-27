@@ -2,6 +2,8 @@ package com.stealth.vaultnotes
 
 import android.app.Activity
 import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.BroadcastReceiver
 import androidx.activity.ComponentActivity
 import androidx.core.content.ContextCompat
@@ -50,6 +52,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -71,7 +74,11 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
@@ -116,6 +123,15 @@ private fun formatVaultFileSize(bytes: Long): String = when {
     bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
     else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
+
+private fun amoledOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedContainerColor = AmoledPalette.CardElevated, unfocusedContainerColor = AmoledPalette.CardElevated,
+    focusedBorderColor = AmoledPalette.Accent, unfocusedBorderColor = AmoledPalette.Border,
+    focusedTextColor = AmoledPalette.TextPrimary, unfocusedTextColor = AmoledPalette.TextPrimary,
+    focusedPlaceholderColor = AmoledPalette.TextMuted, unfocusedPlaceholderColor = AmoledPalette.TextMuted,
+    focusedLabelColor = AmoledPalette.Accent, unfocusedLabelColor = AmoledPalette.TextSecondary,
+    cursorColor = AmoledPalette.Accent
+)
 
 @Composable
 private fun AmoledVaultEmptyState(
@@ -278,6 +294,17 @@ fun SecretVaultScreen(
     var folderBeingRenamed by remember { mutableStateOf("") }
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var showEmptyTrashDialog by remember { mutableStateOf(false) }
+    var showChangePasscodeDialog by remember { mutableStateOf(false) }
+    var showDiagnosticsDialog by remember { mutableStateOf(false) }
+    var currentPass by remember { mutableStateOf("") }
+    var newPass by remember { mutableStateOf("") }
+    var confirmPass by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
+    var isUpdatingPasscode by remember { mutableStateOf(false) }
+    var isDiagnosticsLoading by remember { mutableStateOf(false) }
+    var diagnosticReportText by remember { mutableStateOf("") }
+    var diagnosticReportFileName by remember { mutableStateOf("") }
+    var diagnosticStorageLocation by remember { mutableStateOf("") }
     var isBusy by remember { mutableStateOf(false) }
     var busyMessage by remember { mutableStateOf("") }
 
@@ -758,6 +785,17 @@ fun SecretVaultScreen(
                                                 onClick = { showEmptyTrashDialog = true; showVaultOverflowMenu = false }
                                             )
                                         }
+                                        DropdownMenuItem(
+                                            text = { Text(AppLanguage.text(context, "Change passcode", "تغيير رمز المرور"), color = AmoledPalette.TextPrimary) },
+                                            leadingIcon = { Icon(Icons.Default.VpnKey, contentDescription = null, tint = AmoledPalette.Accent) },
+                                            onClick = { showVaultOverflowMenu = false; showChangePasscodeDialog = true }
+                                        )
+                                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
+                                        DropdownMenuItem(
+                                            text = { Text(AppLanguage.text(context, "Diagnostics", "التشخيص"), color = AmoledPalette.TextSecondary) },
+                                            leadingIcon = { Icon(Icons.Default.Info, contentDescription = null, tint = AmoledPalette.TextSecondary) },
+                                            onClick = { showVaultOverflowMenu = false; showDiagnosticsDialog = true }
+                                        )
                                     }
                                 }
                             }
@@ -1390,22 +1428,179 @@ fun SecretVaultScreen(
         )
     }
 
+    if (showChangePasscodeDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                if (!isUpdatingPasscode) {
+                    showChangePasscodeDialog = false
+                    currentPass = ""; newPass = ""; confirmPass = ""; showPass = false
+                }
+            },
+            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+            title = { Text(AppLanguage.text(context, "Change passcode", "تغيير رمز المرور"), color = AmoledPalette.TextPrimary) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = currentPass, onValueChange = { currentPass = it },
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), singleLine = true,
+                        label = { Text(AppLanguage.text(context, "Current passcode", "رمز المرور الحالي")) },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                        trailingIcon = {
+                            IconButton(onClick = { showPass = !showPass }) {
+                                Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
+                                    contentDescription = AppLanguage.text(context, "Toggle passcode visibility", "إظهار أو إخفاء رمز المرور"),
+                                    tint = AmoledPalette.TextSecondary)
+                            }
+                        },
+                        colors = amoledOutlinedTextFieldColors()
+                    )
+                    OutlinedTextField(
+                        value = newPass, onValueChange = { newPass = it },
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), singleLine = true,
+                        label = { Text(AppLanguage.text(context, "New passcode", "رمز المرور الجديد")) },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                        colors = amoledOutlinedTextFieldColors()
+                    )
+                    OutlinedTextField(
+                        value = confirmPass, onValueChange = { confirmPass = it },
+                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), singleLine = true,
+                        label = { Text(AppLanguage.text(context, "Confirm new passcode", "تأكيد رمز المرور الجديد")) },
+                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                        colors = amoledOutlinedTextFieldColors()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val cleanCurrent = currentPass.trim()
+                        val cleanNew = newPass.trim()
+                        when {
+                            cleanCurrent.isBlank() || cleanNew.isBlank() || confirmPass.isBlank() ->
+                                Toast.makeText(context, AppLanguage.text(context, "Please fill in all fields.", "يرجى ملء جميع الحقول."), Toast.LENGTH_SHORT).show()
+                            cleanNew != confirmPass.trim() ->
+                                Toast.makeText(context, AppLanguage.text(context, "New passcodes do not match.", "رمزا المرور الجديدان غير متطابقين."), Toast.LENGTH_SHORT).show()
+                            else -> {
+                                isUpdatingPasscode = true
+                                scope.launch {
+                                    val ok = withContext(Dispatchers.IO) {
+                                        runCatching { SecurityCrypto.changePasscode(context, cleanCurrent, cleanNew) }.getOrDefault(false)
+                                    }
+                                    isUpdatingPasscode = false
+                                    if (ok) {
+                                        showChangePasscodeDialog = false
+                                        currentPass = ""; newPass = ""; confirmPass = ""; showPass = false
+                                        Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        Toast.makeText(context, AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح."), Toast.LENGTH_LONG).show()
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    enabled = !isUpdatingPasscode, shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
+                ) {
+                    if (isUpdatingPasscode) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AmoledPalette.OnAccent, strokeWidth = 2.dp)
+                        Spacer(Modifier.width(8.dp))
+                    }
+                    Text(AppLanguage.text(context, "Update", "تحديث"), fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showChangePasscodeDialog = false }, enabled = !isUpdatingPasscode) {
+                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showDiagnosticsDialog) {
+        LaunchedEffect(showDiagnosticsDialog) {
+            isDiagnosticsLoading = true
+            val report = withContext(Dispatchers.IO) {
+                CrashReportManager.consumePendingReportNotice(context)
+                Triple(CrashReportManager.getLatestReportText(context),
+                    CrashReportManager.getLatestReportFileName(context),
+                    CrashReportManager.getStorageLocationDescription())
+            }
+            diagnosticReportText = report.first
+            diagnosticReportFileName = report.second
+            diagnosticStorageLocation = report.third
+            isDiagnosticsLoading = false
+        }
+        AlertDialog(
+            onDismissRequest = { showDiagnosticsDialog = false },
+            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+            title = { Text(AppLanguage.text(context, "Diagnostics", "التشخيص"), color = AmoledPalette.TextPrimary) },
+            text = {
+                when {
+                    isDiagnosticsLoading -> Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = AmoledPalette.Accent, modifier = Modifier.size(24.dp))
+                    }
+                    diagnosticReportText.isNotBlank() -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(diagnosticReportFileName, color = AmoledPalette.TextMuted, fontSize = 11.sp)
+                        Text(diagnosticStorageLocation, color = AmoledPalette.TextMuted, fontSize = 11.sp)
+                        SelectionContainer {
+                            Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(12.dp))
+                                .background(AmoledPalette.CardElevated).border(1.dp, AmoledPalette.Border, RoundedCornerShape(12.dp))
+                                .verticalScroll(rememberScrollState()).padding(10.dp)) {
+                                Text(diagnosticReportText, color = AmoledPalette.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                            }
+                        }
+                    }
+                    else -> Text(AppLanguage.text(context, "No diagnostic reports recorded yet.", "لا توجد تقارير تشخيص مسجّلة بعد."),
+                        color = AmoledPalette.TextSecondary)
+                }
+            },
+            confirmButton = {
+                if (!isDiagnosticsLoading && diagnosticReportText.isNotBlank()) {
+                    Button(onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (clipboard != null) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostics", diagnosticReportText))
+                            Toast.makeText(context, AppLanguage.text(context, "Diagnostic report copied.", "تم نسخ تقرير التشخيص."), Toast.LENGTH_SHORT).show()
+                        }
+                    }, shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)) {
+                        Text(AppLanguage.text(context, "Copy", "نسخ"), fontWeight = FontWeight.Bold)
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDiagnosticsDialog = false }) {
+                    Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.TextSecondary)
+                }
+            }
+        )
+    }
+
     if (showRenameFolderDialog) {
         var renamedFolder by remember(folderBeingRenamed) { mutableStateOf(folderBeingRenamed) }
         AlertDialog(
             onDismissRequest = { showRenameFolderDialog = false },
+            shape = AmoledDialogShape,
             containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = { Text(AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), color = AmoledPalette.TextPrimary) },
             text = {
                 OutlinedTextField(
                     value = renamedFolder,
                     onValueChange = { renamedFolder = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
                     singleLine = true,
-                    placeholder = { Text(AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد...")) }
+                    placeholder = { Text(AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد...")) },
+                    colors = amoledOutlinedTextFieldColors()
                 )
             },
             confirmButton = {
-                Button(onClick = {
+                Button(
+                    onClick = {
                     val newName = renamedFolder.trim()
                     if (folderBeingRenamed == "General") {
                         Toast.makeText(context, AppLanguage.text(context, "The General folder cannot be renamed.", "لا يمكن إعادة تسمية المجلد العام."), Toast.LENGTH_SHORT).show()
@@ -1437,7 +1632,10 @@ fun SecretVaultScreen(
                             } else Toast.makeText(context, AppLanguage.text(context, "Could not rename folder safely.", "تعذّرت إعادة تسمية المجلد بأمان."), Toast.LENGTH_LONG).show()
                         }
                     }
-                }) { Text(AppLanguage.text(context, "Rename", "إعادة تسمية")) }
+                },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
+                ) { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { showRenameFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
@@ -1449,18 +1647,24 @@ fun SecretVaultScreen(
         var folderName by remember { mutableStateOf("") }
         AlertDialog(
             onDismissRequest = { showNewFolderDialog = false },
+            shape = AmoledDialogShape,
             containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = { Text(AppLanguage.text(context, "Create Subfolder / Album", "إنشاء مجلد فرعي / ألبوم"), color = AmoledPalette.TextPrimary) },
             text = {
                 OutlinedTextField(
                     value = folderName,
                     onValueChange = { folderName = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
                     placeholder = { Text(AppLanguage.text(context, "Folder or album name...", "اسم المجلد أو الألبوم...")) },
-                    singleLine = true
+                    singleLine = true,
+                    colors = amoledOutlinedTextFieldColors()
                 )
             },
             confirmButton = {
-                Button(onClick = {
+                Button(
+                    onClick = {
                     val name = folderName.trim()
                     if (isReservedGeneralFolderName(name)) {
                         Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
@@ -1477,7 +1681,10 @@ fun SecretVaultScreen(
                         }
                     } else Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
                     showNewFolderDialog = false
-                }) { Text(AppLanguage.text(context, "Create", "إنشاء")) }
+                },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
+                ) { Text(AppLanguage.text(context, "Create", "إنشاء"), fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { showNewFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
@@ -1488,13 +1695,18 @@ fun SecretVaultScreen(
     if (showMoveFolderDialog) {
         AlertDialog(
             onDismissRequest = { showMoveFolderDialog = false },
+            shape = AmoledDialogShape,
             containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = { Text(AppLanguage.text(context, "Move ${selectedIds.size} file(s) to folder", "نقل ${selectedIds.size} ملفًا إلى مجلد"), color = AmoledPalette.TextPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Column(
+                    modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
                     subFolders.forEach { targetFolder ->
                         TextButton(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(AmoledPalette.CardElevated),
                             onClick = {
                                 val updated = vaultFiles.map {
                                     if (it.id in selectedIds) it.copy(subFolder = targetFolder, isAlbumCover = false) else it
@@ -1527,12 +1739,15 @@ fun SecretVaultScreen(
     if (showEmptyTrashDialog) {
         AlertDialog(
             onDismissRequest = { showEmptyTrashDialog = false },
+            shape = AmoledDialogShape,
             containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = { Text(AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"), color = AmoledPalette.TextPrimary) },
             text = { Text(AppLanguage.text(context, "All items in this trash view will be permanently erased.", "سيتم حذف جميع العناصر في سلة المحذوفات هذه نهائيًا."), color = AmoledPalette.TextSecondary) },
             confirmButton = {
                 Button(
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger),
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
                     onClick = {
                         if (currentTab == 3 && showSecretTrash) {
                             val updated = secretNotes.filterNot { it.isTrashed }.toMutableList()
@@ -1559,7 +1774,7 @@ fun SecretVaultScreen(
                         }
                         showEmptyTrashDialog = false
                     }
-                ) { Text(AppLanguage.text(context, "Delete All", "حذف الكل"), color = AmoledPalette.TextPrimary) }
+                ) { Text(AppLanguage.text(context, "Delete All", "حذف الكل"), color = AmoledPalette.OnAccent, fontWeight = FontWeight.Bold) }
             },
             dismissButton = {
                 TextButton(onClick = { showEmptyTrashDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
