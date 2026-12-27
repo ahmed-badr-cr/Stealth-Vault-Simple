@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import android.widget.Toast
@@ -21,6 +22,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -33,6 +35,9 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -44,6 +49,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
@@ -55,6 +61,7 @@ import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 
 class MainActivity : ComponentActivity() {
 
@@ -64,6 +71,7 @@ class MainActivity : ComponentActivity() {
     private val appLanguageState = mutableStateOf(AppLanguage.ARABIC)
     @Volatile private var isVaultPickerActive = false
     @Volatile private var isVaultUnlockInProgress = false
+    private var isActivityResumed = false
 
     override fun attachBaseContext(newBase: Context) {
         originalBaseContext = newBase
@@ -95,6 +103,7 @@ class MainActivity : ComponentActivity() {
                     triggerSubtleVibration()
                     SecurityCrypto.lockVaultSession(this)
                     isVaultOpenState.value = false
+                    syncPanicSensor()
                 }
             }
         }
@@ -109,6 +118,7 @@ class MainActivity : ComponentActivity() {
                 AmoledVaultTheme {
                     StealthNotesApp(
                     activity = this@MainActivity,
+                    currentLanguage = appLanguageState.value,
                     onLanguageChanged = { language ->
                         appLanguageState.value = language
                     },
@@ -117,6 +127,7 @@ class MainActivity : ComponentActivity() {
                     onVaultStateChange = { open ->
                         if (!open) SecurityCrypto.lockVaultSession(this)
                         isVaultOpenState.value = open
+                        syncPanicSensor()
                     },
                     onVaultPickerStateChange = { isVaultPickerActive = it },
                     onVaultUnlockProgressChange = { isVaultUnlockInProgress = it },
@@ -127,26 +138,32 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun syncPanicSensor() {
+        if (isActivityResumed && isVaultOpenState.value) panicSensor?.start() else panicSensor?.stop()
+    }
+
     private fun triggerSubtleVibration() {
         try {
-            val vibrator = getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator ?: return
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vibrator.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                getSystemService(VibratorManager::class.java)?.defaultVibrator
             } else {
                 @Suppress("DEPRECATION")
-                vibrator.vibrate(45L)
-            }
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+            vibrator.vibrate(VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE))
         } catch (_: Exception) {}
     }
 
     override fun onResume() {
         super.onResume()
         isVaultPickerActive = false
-        panicSensor?.start()
+        isActivityResumed = true
+        syncPanicSensor()
     }
     override fun onPause() {
         super.onPause()
-        panicSensor?.stop()
+        isActivityResumed = false
+        syncPanicSensor()
     }
 
     override fun onStop() {
@@ -161,6 +178,7 @@ class MainActivity : ComponentActivity() {
         if (!isChangingConfigurations) {
             CrashReportManager.markAppBackgrounded(this)
         }
+        syncPanicSensor()
         if (!isChangingConfigurations) {
             AppLanguage.updateLauncherAlias(this, AppLanguage.getLanguage(this))
         }
@@ -175,6 +193,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+private fun daysRemainingInPublicTrash(trashedAt: Long?): Long {
+    if (trashedAt == null) return 30L
+    val remainingMillis = (30L * 24 * 60 * 60 * 1000L) - (System.currentTimeMillis() - trashedAt)
+    return TimeUnit.MILLISECONDS.toDays(remainingMillis).coerceIn(0L, 30L)
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun StealthNotesApp(
@@ -186,12 +210,15 @@ fun StealthNotesApp(
     onVaultPickerStateChange: (Boolean) -> Unit,
     onVaultUnlockProgressChange: (Boolean) -> Unit,
     isVaultUnlockProgressActive: () -> Boolean,
+    currentLanguage: String,
 
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
     val scope = rememberCoroutineScope()
-    val dateFormatter = remember { SimpleDateFormat("yyyy/MM/dd  hh:mm a", Locale.getDefault()) }
+    val dateFormatter = remember(currentLanguage) { SimpleDateFormat("yyyy/MM/dd  hh:mm a", Locale.forLanguageTag(currentLanguage)) }
+    val snackbarHostState = remember { SnackbarHostState() }
+    val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
 
     var isFirstRun by remember { mutableStateOf(SecurityCrypto.isFirstRun(context)) }
     var publicNotes by remember { mutableStateOf<List<NoteItem>>(emptyList()) }
@@ -285,13 +312,35 @@ fun StealthNotesApp(
         var confirmPasscode by remember { mutableStateOf("") }
         var showPass by remember { mutableStateOf(false) }
         var isSavingPasscode by remember { mutableStateOf(false) }
+        val confirmFocusRequester = remember { FocusRequester() }
+
+        fun submitSetupPasscode() {
+            if (isSavingPasscode) return
+            val cleanPass = newPasscode.trim()
+            val cleanConfirm = confirmPasscode.trim()
+            when {
+                cleanPass.isEmpty() -> Toast.makeText(context, AppLanguage.text(context, "Please enter a passcode.", "يرجى إدخال رمز المرور."), Toast.LENGTH_SHORT).show()
+                cleanPass != cleanConfirm -> Toast.makeText(context, AppLanguage.text(context, "Passcodes do not match.", "رمزا المرور غير متطابقين."), Toast.LENGTH_SHORT).show()
+                else -> {
+                    isSavingPasscode = true
+                    scope.launch {
+                        val saved = withContext(Dispatchers.IO) {
+                            try { SecurityCrypto.setPasscode(context, cleanPass); true } catch (_: Exception) { false }
+                        }
+                        if (saved) isFirstRun = false else {
+                            isSavingPasscode = false
+                            Toast.makeText(context, AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+        }
 
         Surface(modifier = Modifier.fillMaxSize(), color = AmoledPalette.Canvas) {
             Column(
                 modifier = Modifier.fillMaxSize()
                     .statusBarsPadding()
-                    .navigationBarsPadding()
-                    .imePadding()
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 28.dp, vertical = 36.dp),
                 verticalArrangement = Arrangement.Center,
@@ -318,7 +367,8 @@ fun StealthNotesApp(
                     AppLanguage.text(context, "To secure your workspace, set your secret passcode now (letters, numbers, or symbols). Type it in the Search bar anytime to open your private vault.", "لتأمين مساحة العمل، أنشئ رمز المرور السري الآن (حروف أو أرقام أو رموز). اكتب الرمز في شريط البحث في أي وقت لفتح خزنتك الخاصة."),
                     color = AmoledPalette.TextSecondary,
                     fontSize = 14.sp,
-                    lineHeight = 21.sp
+                    lineHeight = 21.sp,
+                    textAlign = TextAlign.Center
                 )
                 Spacer(Modifier.height(32.dp))
                 OutlinedTextField(
@@ -328,7 +378,8 @@ fun StealthNotesApp(
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { confirmFocusRequester.requestFocus() }),
                     trailingIcon = {
                         IconButton(onClick = { showPass = !showPass }) {
                             Icon(
@@ -358,7 +409,8 @@ fun StealthNotesApp(
                     singleLine = true,
                     shape = RoundedCornerShape(16.dp),
                     visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); submitSetupPasscode() }),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedContainerColor = AmoledPalette.CardElevated,
                         unfocusedContainerColor = AmoledPalette.CardElevated,
@@ -369,7 +421,7 @@ fun StealthNotesApp(
                         focusedLabelColor = AmoledPalette.Accent,
                         unfocusedLabelColor = AmoledPalette.TextSecondary
                     ),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth().focusRequester(confirmFocusRequester)
                 )
                 Spacer(Modifier.height(26.dp))
                 Button(
@@ -379,34 +431,7 @@ fun StealthNotesApp(
                         containerColor = AmoledPalette.Accent,
                         contentColor = AmoledPalette.OnAccent
                     ),
-                    onClick = {
-                        val cleanPass = newPasscode.trim()
-                        val cleanConfirm = confirmPasscode.trim()
-                        when {
-                            cleanPass.isEmpty() -> Toast.makeText(context, AppLanguage.text(context, "Please enter a passcode.", "يرجى إدخال رمز المرور."), Toast.LENGTH_SHORT).show()
-                            cleanPass != cleanConfirm -> Toast.makeText(context, AppLanguage.text(context, "Passcodes do not match.", "رمزا المرور غير متطابقين."), Toast.LENGTH_SHORT).show()
-                            isSavingPasscode -> Unit
-                            else -> {
-                                isSavingPasscode = true
-                                scope.launch {
-                                    val saved = withContext(Dispatchers.IO) {
-                                        try {
-                                            SecurityCrypto.setPasscode(context, cleanPass)
-                                            true
-                                        } catch (_: Exception) {
-                                            false
-                                        }
-                                    }
-                                    if (saved) {
-                                        isFirstRun = false
-                                    } else {
-                                        isSavingPasscode = false
-                                        Toast.makeText(context, AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
-                                    }
-                                }
-                            }
-                        }
-                    },
+                    onClick = { submitSetupPasscode() },
                     enabled = !isSavingPasscode
                 ) {
                     if (isSavingPasscode) {
@@ -471,12 +496,30 @@ fun StealthNotesApp(
         filtered.sortedWith(compareByDescending<NoteItem> { it.isPinned }.thenByDescending { it.updatedAt })
     }
 
-    val activeNotesCount = publicNotes.count { !it.isTrashed }
-    val trashedNotesCount = publicNotes.count { it.isTrashed }
+    val activeNotesCount = remember(publicNotes) { publicNotes.count { !it.isTrashed } }
+    val trashedNotesCount = remember(publicNotes) { publicNotes.count { it.isTrashed } }
     val inTrash = showTrashBin
     val readError = StorageRepository.hasPublicNotesReadError()
 
+    fun restorePublicNote(note: NoteItem) {
+        val updated = publicNotes.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, updated) }
+            if (saved) {
+                publicNotes = updated
+                Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     Scaffold(
+        snackbarHost = {
+            SnackbarHost(hostState = snackbarHostState) { data ->
+                Snackbar(snackbarData = data, containerColor = AmoledPalette.CardElevated, contentColor = AmoledPalette.TextPrimary, actionColor = AmoledPalette.Accent, shape = RoundedCornerShape(16.dp))
+            }
+        },
         contentWindowInsets = WindowInsets(0, 0, 0, 0),
         containerColor = AmoledPalette.Canvas,
         topBar = {
@@ -516,13 +559,14 @@ fun StealthNotesApp(
                         ) {
                             Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary)
                         }
-                        DropdownMenu(
-                            expanded = showOverflowMenu,
-                            onDismissRequest = { showOverflowMenu = false },
-                            modifier = Modifier
-                                .background(AmoledPalette.Card, AmoledDialogShape)
-                                .border(1.dp, AmoledPalette.Border, AmoledDialogShape)
-                        ) {
+                        MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
+                            DropdownMenu(
+                                expanded = showOverflowMenu,
+                                onDismissRequest = { showOverflowMenu = false },
+                                modifier = Modifier
+                                    .background(AmoledPalette.Card)
+                                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))
+                            ) {
                             DropdownMenuItem(
                                 text = { Text(AppLanguage.text(context, "App language", "لغة التطبيق"), color = AmoledPalette.TextPrimary) },
                                 leadingIcon = { Icon(Icons.Default.Language, null, tint = AmoledPalette.Accent) },
@@ -552,6 +596,7 @@ fun StealthNotesApp(
                                     importLauncher.launch(arrayOf("application/json", "*/*"))
                                 }
                             )
+                            }
                         }
                     }
                 }
@@ -579,7 +624,6 @@ fun StealthNotesApp(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
-                .navigationBarsPadding()
                 .imePadding()
                 .padding(horizontal = 18.dp)
         ) {
@@ -703,6 +747,7 @@ fun StealthNotesApp(
                     Row(
                         modifier = Modifier
                             .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
                             .background(fill, RoundedCornerShape(12.dp))
                             .combinedClickable(onClick = { showTrashBin = trashTab })
                             .padding(vertical = 11.dp, horizontal = 8.dp),
@@ -797,7 +842,7 @@ fun StealthNotesApp(
             } else {
                 LazyColumn(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 92.dp)
+                    contentPadding = PaddingValues(bottom = 92.dp + navBarBottom)
                 ) {
                     items(displayedNotes, key = { it.id }) { note ->
                         Card(
@@ -806,6 +851,7 @@ fun StealthNotesApp(
                             colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card),
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clip(AmoledCardShape)
                                 .combinedClickable(
                                     onClick = {
                                         if (!inTrash) activeNoteForEdit = note
@@ -823,7 +869,17 @@ fun StealthNotesApp(
                                             if (saved) {
                                                 publicNotes = updated
                                                 if (movingToTrash) {
-                                                    Toast.makeText(context, AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"), Toast.LENGTH_SHORT).show()
+                                                    snackbarHostState.currentSnackbarData?.dismiss()
+                                                    val result = snackbarHostState.showSnackbar(
+                                                        message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
+                                                        actionLabel = AppLanguage.text(context, "Undo", "تراجع"),
+                                                        duration = SnackbarDuration.Short
+                                                    )
+                                                    if (result == SnackbarResult.ActionPerformed) {
+                                                        val restored = publicNotes.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
+                                                        val undoSaved = withContext(Dispatchers.IO) { StorageRepository.savePublicNotes(context, restored) }
+                                                        if (undoSaved) publicNotes = restored else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                                                    }
                                                 } else {
                                                     Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
                                                 }
@@ -873,17 +929,20 @@ fun StealthNotesApp(
                                     modifier = Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(dateFormatter.format(Date(note.updatedAt)), color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
+                                    val daysLeft = daysRemainingInPublicTrash(note.trashedAt)
+                                    Text(dateFormatter.format(Date(note.updatedAt)) + if (inTrash) AppLanguage.text(context, " • ${daysLeft}d left", " • متبقي $daysLeft يوم") else "", color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f))
                                     if (inTrash) {
                                         Row(
                                             modifier = Modifier
+                                                .clip(RoundedCornerShape(50))
                                                 .background(AmoledPalette.SuccessMuted, RoundedCornerShape(50))
+                                                .clickable { restorePublicNote(note) }
                                                 .padding(horizontal = 9.dp, vertical = 6.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Icon(Icons.Default.Restore, contentDescription = null, tint = AmoledPalette.Success, modifier = Modifier.size(13.dp))
                                             Spacer(Modifier.width(4.dp))
-                                            Text(AppLanguage.text(context, "Long-press to restore", "اضغط مطولًا للاستعادة"), color = AmoledPalette.Success, fontSize = 10.sp)
+                                            Text(AppLanguage.text(context, "Restore", "استعادة"), color = AmoledPalette.Success, fontSize = 10.sp)
                                         }
                                     }
                                 }
@@ -952,6 +1011,7 @@ fun StealthNotesApp(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
                             .background(if (selectedLanguage == AppLanguage.ARABIC) AmoledPalette.AccentMuted else AmoledPalette.CardElevated, RoundedCornerShape(14.dp))
                             .combinedClickable(onClick = { selectedLanguage = AppLanguage.ARABIC })
                             .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -967,6 +1027,7 @@ fun StealthNotesApp(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .clip(RoundedCornerShape(14.dp))
                             .background(if (selectedLanguage == AppLanguage.ENGLISH) AmoledPalette.AccentMuted else AmoledPalette.CardElevated, RoundedCornerShape(14.dp))
                             .combinedClickable(onClick = { selectedLanguage = AppLanguage.ENGLISH })
                             .padding(horizontal = 12.dp, vertical = 8.dp),
@@ -995,12 +1056,12 @@ fun StealthNotesApp(
                         }
                     }
                 ) {
-                    Text(if (selectedLanguage == AppLanguage.ARABIC) "تطبيق" else AppLanguage.text(context, "Apply", "تطبيق"), fontWeight = FontWeight.Bold)
+                    Text(AppLanguage.text(context, "Apply", "تطبيق"), fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showLanguageDialog = false }) {
-                    Text(if (AppLanguage.getLanguage(context) == AppLanguage.ARABIC) "إلغاء" else AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
+                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
                 }
             }
         )
