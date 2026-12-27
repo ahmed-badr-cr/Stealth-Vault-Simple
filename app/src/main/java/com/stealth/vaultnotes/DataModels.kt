@@ -13,6 +13,11 @@ import java.util.concurrent.ConcurrentHashMap
 
 private val WORD_SPLIT_REGEX = "\\s+".toRegex()
 
+internal fun canonicalizeVaultSubFolder(raw: String?): String {
+    val trimmed = raw.orEmpty().trim()
+    return if (trimmed.isBlank() || trimmed == "العام" || trimmed.equals("General", ignoreCase = true)) "General" else trimmed
+}
+
 data class NoteItem(
     val id: String = UUID.randomUUID().toString(),
     var title: String = "",
@@ -81,10 +86,10 @@ object StorageRepository {
             id = (item.id as String?).takeUnless { it.isNullOrBlank() } ?: UUID.randomUUID().toString(),
             originalName = (item.originalName as String?).orEmpty().ifBlank { "Unnamed file" },
             mimeType = (item.mimeType as String?).orEmpty().ifBlank { "application/octet-stream" },
-            subFolder = (item.subFolder as String?).orEmpty().trim()
-                .let { if (it.isBlank() || it == "العام") "General" else it },
+            subFolder = canonicalizeVaultSubFolder(item.subFolder),
             sizeBytes = item.sizeBytes.coerceAtLeast(0L),
-            addedAt = item.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+            addedAt = item.addedAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            trashedAt = if (item.isTrashed) item.trashedAt?.takeIf { it > 0L } else null
         )
     }
     private val gson = Gson()
@@ -167,7 +172,8 @@ object StorageRepository {
             textDirection = if ((note.textDirection as String?) == "ltr") "ltr" else "rtl",
             isSecret = forceSecret ?: note.isSecret,
             reminderTime = if (forceSecret == true) null else note.reminderTime,
-            updatedAt = note.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+            updatedAt = note.updatedAt.takeIf { it > 0L } ?: System.currentTimeMillis(),
+            trashedAt = if (note.isTrashed) note.trashedAt?.takeIf { it > 0L } else null
         )
     }
 
@@ -262,7 +268,7 @@ object StorageRepository {
         return try {
             val decryptedBytes = SecurityCrypto.decryptBytes(context, file.readBytes())
             val json = String(decryptedBytes, Charsets.UTF_8)
-            val type = object : TypeToken<MutableList<NoteItem>>() {}.type
+            val type = object : TypeToken<MutableList<NoteItem?>>() {}.type
             val rawList: MutableList<NoteItem?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Private notes index is empty or invalid")
             val list = rawList.filterNotNull().map { sanitizeNote(it, forceSecret = true) }.toMutableList()
@@ -282,6 +288,8 @@ object StorageRepository {
             } else {
                 list
             }
+        } catch (_: VaultSessionLockedException) {
+            mutableListOf()
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository private notes read failed", e)
             secretNotesUnreadable = true
@@ -327,15 +335,8 @@ object StorageRepository {
                 "Vault blob directory is not readable"
             }
             vaultIndexUnreadable = false
-            var needsResave = rawList.size != list.size
+            var needsResave = rawList.size != list.size || rawList.filterNotNull().zip(list).any { (raw, clean) -> raw != clean }
             val existingBlobs = list.toMutableList()
-
-            existingBlobs.forEach {
-                if (it.subFolder == "العام" || it.subFolder.isBlank()) {
-                    it.subFolder = "General"
-                    needsResave = true
-                }
-            }
 
             val now = System.currentTimeMillis()
             existingBlobs.forEach {
@@ -358,6 +359,8 @@ object StorageRepository {
             } else {
                 existingBlobs
             }
+        } catch (_: VaultSessionLockedException) {
+            mutableListOf()
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository vault index read failed", e)
             vaultIndexUnreadable = true
@@ -369,7 +372,8 @@ object StorageRepository {
     fun saveVaultFiles(context: Context, files: List<VaultFileItem>): Boolean {
         if (vaultIndexUnreadable) return false
         return try {
-            val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(files).toByteArray(Charsets.UTF_8))
+            val clean = files.mapNotNull { sanitizeVaultFileItem(it) }
+            val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(clean).toByteArray(Charsets.UTF_8))
             writeAtomically(context, vaultIndexFile(context), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository vault index write failed", e)
@@ -425,7 +429,7 @@ object StorageRepository {
         return try {
             val encrypted = SecurityCrypto.encryptBytesForTransfer(
                 key,
-                gson.toJson(files).toByteArray(Charsets.UTF_8)
+                gson.toJson(files.mapNotNull { sanitizeVaultFileItem(it) }).toByteArray(Charsets.UTF_8)
             )
             writeAtomically(context, vaultIndexFile(context), encrypted)
         } catch (e: Exception) {
@@ -466,10 +470,14 @@ object StorageRepository {
             val folders: MutableList<String?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Folder index is empty or invalid")
             unreadableFolderIndexes.remove(mediaType)
-            folders.filterNotNull().map { if (it.trim() == "العام") "General" else it.trim() }
-                .filter { it.isNotEmpty() }
+            val clean = folders.filterNotNull().map { it.trim() }.filter { it.isNotEmpty() }
+                .map { canonicalizeVaultSubFolder(it) }
                 .distinctBy { it.lowercase(Locale.ROOT) }
-                .toMutableList().apply { if (none { it == "General" }) add(0, "General") }
+                .toMutableList().apply { removeAll { it == "General" }; add(0, "General") }
+            if (folders.filterNotNull() != clean) saveVaultFolders(context, mediaType, clean)
+            clean
+        } catch (_: VaultSessionLockedException) {
+            mutableListOf("General")
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository folder index read failed", e)
             unreadableFolderIndexes.add(mediaType)
@@ -482,11 +490,10 @@ object StorageRepository {
         if (mediaType in unreadableFolderIndexes) return false
         return try {
             val target = vaultFoldersFile(context, mediaType)
-            val cleanList = folders.filterNotNull()
-                .map { if (it.trim() == "العام") "General" else it.trim() }
-                .filter { it.isNotEmpty() }
-                 .distinctBy { it.lowercase(Locale.ROOT) }
-                .toMutableList().apply { if (none { it == "General" }) add(0, "General") }
+            val cleanList = folders.map { it.trim() }.filter { it.isNotEmpty() }
+                .map { canonicalizeVaultSubFolder(it) }
+                .distinctBy { it.lowercase(Locale.ROOT) }
+                .toMutableList().apply { removeAll { it == "General" }; add(0, "General") }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(cleanList).toByteArray(Charsets.UTF_8))
             writeAtomically(context, target, encrypted)
         } catch (e: Exception) {
