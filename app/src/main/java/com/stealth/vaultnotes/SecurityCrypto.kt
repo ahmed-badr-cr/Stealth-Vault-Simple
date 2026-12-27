@@ -631,8 +631,8 @@ object SecurityCrypto {
                 throw e
             }
             destination
-        } catch (e: VaultSessionLockedException) {
-            throw e
+        } catch (_: VaultSessionLockedException) {
+            null
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "Vault preview decryption failed", e)
             null
