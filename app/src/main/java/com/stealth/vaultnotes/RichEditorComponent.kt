@@ -5,6 +5,8 @@ import androidx.activity.ComponentActivity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.print.PrintAttributes
 import android.print.PrintManager
@@ -15,6 +17,7 @@ import android.util.Base64
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -30,8 +33,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.FormatAlignLeft
-import androidx.compose.material.icons.automirrored.filled.FormatAlignRight
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -63,6 +65,29 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
+private val EDITOR_WORD_SPLIT_REGEX = "\\s+".toRegex()
+
+private fun sanitizeEditorHtml(raw: String): String {
+    var safe = raw
+        .replace(Regex("""(?is)<script\b[^>]*>.*?</script\s*>"""), "")
+        .replace(Regex("""(?is)<iframe\b[^>]*>.*?</iframe\s*>"""), "")
+        .replace(Regex("""(?is)<object\b[^>]*>.*?</object\s*>"""), "")
+        .replace(Regex("""(?is)<embed\b[^>]*?/?>"""), "")
+        .replace(Regex("""(?is)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"""), "")
+    safe = safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*("|')\s*javascript:[^"']*\2"""), "$1=\"#\"")
+    return safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*javascript:[^\s>]+"""), "$1=\"#\"")
+}
+
+private fun formatReadingTime(context: Context, seconds: Int): String {
+    val value = seconds.coerceAtLeast(0)
+    if (value < 60) return AppLanguage.text(context, "~" + value + "s", "نحو " + value + "ث")
+    val minutes = value / 60
+    val remainder = value % 60
+    val english = if (remainder == 0) "~" + minutes + "m" else "~" + minutes + "m " + remainder + "s"
+    val arabic = if (remainder == 0) "نحو " + minutes + "د" else "نحو " + minutes + "د " + remainder + "ث"
+    return AppLanguage.text(context, english, arabic)
+}
+
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -73,7 +98,8 @@ fun NoteEditorScreen(
     onSave: suspend (NoteItem) -> Unit,
     onBack: () -> Unit,
     isPrivateNote: Boolean = false,
-    discardIfEmpty: Boolean = false
+    discardIfEmpty: Boolean = false,
+    onPickerStateChange: (Boolean) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -93,6 +119,11 @@ fun NoteEditorScreen(
     var isItalicActive by remember(note.id) { mutableStateOf(false) }
     var isUnderlineActive by remember(note.id) { mutableStateOf(false) }
     var isBulletListActive by remember(note.id) { mutableStateOf(false) }
+    var isStrikeActive by remember(note.id) { mutableStateOf(false) }
+    var isNumberedListActive by remember(note.id) { mutableStateOf(false) }
+    var isChecklistActive by remember(note.id) { mutableStateOf(false) }
+    var isSaving by remember(note.id) { mutableStateOf(false) }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
     var hasBeenPersisted by remember(note.id) { mutableStateOf(!discardIfEmpty) }
 
@@ -136,6 +167,7 @@ fun NoteEditorScreen(
     val galleryImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
+        onPickerStateChange(false)
         uri?.let {
             scope.launch {
                 var decodedBitmap: Bitmap? = null
@@ -151,9 +183,29 @@ fun NoteEditorScreen(
                             while (bounds.outWidth / sample > 1280 || bounds.outHeight / sample > 1280) {
                                 sample *= 2
                             }
-                            context.contentResolver.openInputStream(it)?.use { s ->
+                            val bitmap = context.contentResolver.openInputStream(it)?.use { s ->
                                 BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = sample })
                             }
+                            if (bitmap != null) {
+                                val orientation = context.contentResolver.openInputStream(it)?.use { exifStream ->
+                                    ExifInterface(exifStream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                                } ?: ExifInterface.ORIENTATION_NORMAL
+                                val matrix = Matrix()
+                                when (orientation) {
+                                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                                    ExifInterface.ORIENTATION_TRANSPOSE -> { matrix.preScale(-1f, 1f); matrix.postRotate(90f) }
+                                    ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.preScale(-1f, 1f); matrix.postRotate(270f) }
+                                }
+                                if (!matrix.isIdentity) {
+                                    val oriented = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                                    if (oriented !== bitmap) bitmap.recycle()
+                                    oriented
+                                } else bitmap
+                            } else null
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Exception) {
@@ -183,6 +235,7 @@ fun NoteEditorScreen(
     val cameraImageLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bitmap: Bitmap? ->
+        onPickerStateChange(false)
         if (bitmap != null) {
             encodeBitmapToBase64AndInsert(bitmap)
         }
@@ -215,7 +268,10 @@ fun NoteEditorScreen(
     }
 
     fun persistAndExit() {
+        if (isSaving) return
+        isSaving = true
         if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) {
+            isSaving = false
             onBack()
             return
         }
@@ -229,11 +285,37 @@ fun NoteEditorScreen(
                 throw e
             } catch (_: Exception) {
                 Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+            } finally {
+                isSaving = false
             }
         }
     }
 
+    fun saveInPlace() {
+        if (isSaving) return
+        isSaving = true
+        val persist: () -> Unit = {
+            scope.launch {
+                try {
+                    onSave(buildUpdatedNote())
+                    hasBeenPersisted = true
+                    Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+                } finally {
+                    isSaving = false
+                }
+            }
+        }
+        val editorView = webViewRef
+        if (editorView == null) persist()
+        else editorView.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges(); true;") { persist() }
+    }
+
     fun saveAndExit() {
+        if (isSaving) return
         val editorView = webViewRef
         if (editorView == null) {
             persistAndExit()
@@ -259,6 +341,7 @@ fun NoteEditorScreen(
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .take(80)
 
+        onPickerStateChange(true)
         editorView.evaluateJavascript(
             """
             (function() {
@@ -273,6 +356,9 @@ fun NoteEditorScreen(
                     '@media print {' +
                     'html, body { background: #ffffff !important; color: #111111 !important; padding: 0 !important; margin: 0 !important; min-height: 0 !important; }' +
                     '#editor { background: #ffffff !important; color: #111111 !important; min-height: 0 !important; outline: none !important; }' +
+                    'font[color="#F4F7FA" i], span[style*="#f4f7fa" i], span[style*="244, 247, 250"] { color: #111111 !important; }' +
+                    'mark, span[style*="background"] { color: #111111 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
+                    '#editor * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
                     'img { max-width: 100% !important; height: auto !important; break-inside: avoid; }' +
                     '.todo-item { break-inside: avoid; }' +
                     '}';
@@ -292,6 +378,7 @@ fun NoteEditorScreen(
                     .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
                     .build()
 
+                onPickerStateChange(true)
                 printManager.print(
                     printTitle,
                     editorView.createPrintDocumentAdapter(printTitle),
@@ -303,7 +390,9 @@ fun NoteEditorScreen(
                     Toast.LENGTH_LONG
                 ).show()
             } catch (error: Exception) {
-                Log.e("StealthVaultPDF", "Failed to start A4 PDF export", error)
+                onPickerStateChange(false)
+                Log.e("NotesPrint", "Failed to start A4 PDF export", error)
+                CrashReportManager.recordEvent(context, "PDF print export failed", error)
                 val message = AppLanguage.text(
                     context,
                     "Could not prepare the PDF for printing. Please try again.",
@@ -317,7 +406,7 @@ fun NoteEditorScreen(
     // Save the note automatically when the device back button is pressed.
     BackHandler { saveAndExit() }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(note.id) {
         onDispose {
             webViewRef?.removeJavascriptInterface("AndroidBridge")
             webViewRef?.destroy()
@@ -328,10 +417,11 @@ fun NoteEditorScreen(
     // Preserve the current note before the activity is paused (for example, when
     // opening a file picker or leaving the app). This is especially important
     // because the vault locks and removes its editor when sent to the background.
-    val hostActivity = context as? ComponentActivity
     val saveDraftOnPause by rememberUpdatedState {
+        if (isSaving || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
+        webViewRef?.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges();", null)
         if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
-            hostActivity?.lifecycleScope?.launch(NonCancellable) {
+            activity.lifecycleScope.launch(NonCancellable) {
                 try {
                     onSave(buildUpdatedNote())
                     hasBeenPersisted = true
@@ -343,21 +433,30 @@ fun NoteEditorScreen(
             }
         }
     }
-    DisposableEffect(hostActivity, note.id) {
+    DisposableEffect(activity, note.id) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE) saveDraftOnPause()
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> saveDraftOnPause()
+                Lifecycle.Event.ON_RESUME -> onPickerStateChange(false)
+                else -> Unit
+            }
         }
-        hostActivity?.lifecycle?.addObserver(observer)
-        onDispose { hostActivity?.lifecycle?.removeObserver(observer) }
+        activity.lifecycle.addObserver(observer)
+        onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
     val wordCount = remember(plainText) {
         val clean = plainText.trim()
-        if (clean.isEmpty()) 0 else clean.split("\\s+".toRegex()).size
+        if (clean.isEmpty()) 0 else clean.split(EDITOR_WORD_SPLIT_REGEX).size
     }
     val charCount = remember(plainText) { plainText.length }
     val readingTimeSec = remember(wordCount) {
         if (wordCount == 0) 0 else ((wordCount / 200.0) * 60).toInt().coerceAtLeast(1)
+    }
+    val defaultAlignForDirection = if (textDirection == "rtl") 0 else 2
+    fun closePickers() {
+        showColorPickerForText = false
+        showHighlightPicker = false
     }
 
     Scaffold(
@@ -370,76 +469,76 @@ fun NoteEditorScreen(
                     windowInsets = WindowInsets(0, 0, 0, 0),
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = AmoledPalette.Chrome),
                     title = {
-                        TextField(
-                            value = title,
-                            onValueChange = { title = it },
-                            placeholder = { Text(AppLanguage.text(context, "Note title...", "عنوان الملاحظة..."), color = AmoledPalette.TextMuted) },
-                            singleLine = true,
-                            textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                            colors = TextFieldDefaults.colors(
-                                focusedContainerColor = Color.Transparent,
-                                unfocusedContainerColor = Color.Transparent,
-                                focusedTextColor = AmoledPalette.TextPrimary,
-                                unfocusedTextColor = AmoledPalette.TextPrimary,
-                                cursorColor = AmoledPalette.Accent,
-                                focusedIndicatorColor = Color.Transparent,
-                                unfocusedIndicatorColor = Color.Transparent
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextField(
+                                modifier = Modifier.weight(1f),
+                                value = title,
+                                onValueChange = { title = it },
+                                placeholder = { Text(AppLanguage.text(context, "Note title...", "عنوان الملاحظة..."), color = AmoledPalette.TextMuted) },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                                colors = TextFieldDefaults.colors(
+                                    focusedContainerColor = Color.Transparent,
+                                    unfocusedContainerColor = Color.Transparent,
+                                    focusedTextColor = AmoledPalette.TextPrimary,
+                                    unfocusedTextColor = AmoledPalette.TextPrimary,
+                                    cursorColor = AmoledPalette.Accent,
+                                    focusedIndicatorColor = Color.Transparent,
+                                    unfocusedIndicatorColor = Color.Transparent
+                                )
                             )
-                        )
+                            if (isPinned) {
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Default.PushPin, contentDescription = AppLanguage.text(context, "Pinned", "مثبّتة"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(16.dp))
+                            }
+                        }
                     },
                     navigationIcon = {
                         IconButton(
                             modifier = Modifier.padding(start = 6.dp).size(40.dp)
                                 .clip(CircleShape).background(AmoledPalette.Card)
                                 .border(1.dp, AmoledPalette.Border, CircleShape),
+                            enabled = !isSaving,
                             onClick = { saveAndExit() }
                         ) {
-                            Icon(Icons.Default.ArrowBack, contentDescription = AppLanguage.text(context, "Back", "رجوع"), tint = AmoledPalette.TextPrimary)
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = AppLanguage.text(context, "Back", "رجوع"), tint = AmoledPalette.TextPrimary)
                         }
                     },
                     actions = {
-                        IconButton(
-                            modifier = Modifier.size(38.dp).clip(CircleShape)
-                                .background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('undo'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) {
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('undo');", null) }) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = AppLanguage.text(context, "Undo", "تراجع"), tint = AmoledPalette.TextSecondary)
                         }
-                        IconButton(
-                            modifier = Modifier.size(38.dp).clip(CircleShape)
-                                .background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('redo'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) {
+                        Spacer(Modifier.width(5.dp))
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { webViewRef?.evaluateJavascript("runEditorCommand('redo');", null) }) {
                             Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = AppLanguage.text(context, "Redo", "إعادة"), tint = AmoledPalette.TextSecondary)
                         }
-                        IconButton(
-                            modifier = Modifier.padding(horizontal = 3.dp).size(40.dp)
-                                .clip(CircleShape).background(AmoledPalette.AccentMuted)
-                                .border(1.dp, AmoledPalette.Accent, CircleShape),
-                            onClick = { saveAndExit() }
-                        ) {
+                        Spacer(Modifier.width(5.dp))
+                        IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.AccentMuted).border(1.dp, AmoledPalette.Accent, CircleShape), enabled = !isSaving, onClick = { saveInPlace() }) {
                             Icon(Icons.Default.Check, contentDescription = AppLanguage.text(context, "Save", "حفظ"), tint = AmoledPalette.Accent)
                         }
+                        Spacer(Modifier.width(5.dp))
                         var showNoteOptions by remember(note.id) { mutableStateOf(false) }
                         Box {
-                            IconButton(onClick = { showNoteOptions = true }) {
+                            IconButton(modifier = Modifier.size(38.dp).clip(CircleShape).background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape), onClick = { showNoteOptions = true }) {
                                 Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary)
                             }
-                            DropdownMenu(
-                                expanded = showNoteOptions,
-                                onDismissRequest = { showNoteOptions = false },
-                                modifier = Modifier.background(AmoledPalette.Card)
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(AppLanguage.text(context, if (isPinned) "Unpin note" else "Pin note", if (isPinned) "إلغاء تثبيت الملاحظة" else "تثبيت الملاحظة"), color = AmoledPalette.TextPrimary) },
-                                    leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null, tint = if (isPinned) AmoledPalette.PinAmber else AmoledPalette.TextSecondary) },
-                                    onClick = { isPinned = !isPinned; showNoteOptions = false }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(AppLanguage.text(context, "Export as PDF", "تصدير PDF"), color = AmoledPalette.TextPrimary) },
-                                    leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = AmoledPalette.Accent) },
-                                    onClick = { showNoteOptions = false; if (isPrivateNote) showPrivatePdfWarning = true else launchPdfExport() }
-                                )
+                            MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
+                                DropdownMenu(
+                                    expanded = showNoteOptions,
+                                    onDismissRequest = { showNoteOptions = false },
+                                    modifier = Modifier.background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text(AppLanguage.text(context, if (isPinned) "Unpin note" else "Pin note", if (isPinned) "إلغاء تثبيت الملاحظة" else "تثبيت الملاحظة"), color = AmoledPalette.TextPrimary) },
+                                        leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null, tint = if (isPinned) AmoledPalette.PinAmber else AmoledPalette.TextSecondary) },
+                                        onClick = { isPinned = !isPinned; showNoteOptions = false }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(AppLanguage.text(context, "Export as PDF", "تصدير PDF"), color = AmoledPalette.TextPrimary) },
+                                        leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = AmoledPalette.Accent) },
+                                        onClick = { showNoteOptions = false; if (isPrivateNote) showPrivatePdfWarning = true else launchPdfExport() }
+                                    )
+                                }
                             }
                         }
                     }
@@ -449,174 +548,125 @@ fun NoteEditorScreen(
         },
         bottomBar = {
             Column(
-                modifier = Modifier.fillMaxWidth()
-                    .background(AmoledPalette.Chrome)
-                    .navigationBarsPadding()
-                    .imePadding()
+                modifier = Modifier.fillMaxWidth().background(AmoledPalette.Chrome)
+                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
                     .padding(top = 8.dp, bottom = 4.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (showColorPickerForText || showHighlightPicker) {
                     val textPalette = listOf(
-                        "#F4F7FA" to AmoledPalette.TextPrimary,
-                        "#38BDF8" to AmoledPalette.Accent,
-                        "#FBBF24" to AmoledPalette.PinAmber,
-                        "#34D399" to AmoledPalette.Success,
-                        "#FB7185" to AmoledPalette.Danger,
-                        "#8E98A8" to AmoledPalette.TextSecondary,
+                        "#F4F7FA" to AmoledPalette.TextPrimary, "#38BDF8" to AmoledPalette.Accent,
+                        "#FBBF24" to AmoledPalette.PinAmber, "#34D399" to AmoledPalette.Success,
+                        "#FB7185" to AmoledPalette.Danger, "#8E98A8" to AmoledPalette.TextSecondary,
                         "#5D6675" to AmoledPalette.TextMuted
                     )
                     val highlightPalette = listOf(
                         "transparent" to AmoledPalette.Card,
-                        "#0C2A3B" to AmoledPalette.AccentMuted,
-                        "#2C1219" to AmoledPalette.DangerMuted,
-                        "#0E2920" to AmoledPalette.SuccessMuted,
-                        "#171A21" to AmoledPalette.CardElevated,
-                        "#222733" to AmoledPalette.Border
+                        "#6B4E08" to Color(0xFF85610B), "#0E4A6B" to Color(0xFF155E85),
+                        "#5E1C2B" to Color(0xFF7A2438), "#134E3A" to Color(0xFF1A664C),
+                        "#3B2667" to Color(0xFF4F348A), "#2E3545" to Color(0xFF3E475C)
                     )
                     val activePalette = if (showColorPickerForText) textPalette else highlightPalette
-                    Surface(
-                        shape = RoundedCornerShape(20.dp),
-                        color = AmoledPalette.Card,
-                        border = BorderStroke(1.dp, AmoledPalette.Border),
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                    ) {
+                    Surface(shape = RoundedCornerShape(20.dp), color = AmoledPalette.Card, border = BorderStroke(1.dp, AmoledPalette.Border), modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)) {
                         Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 9.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                if (showColorPickerForText) AppLanguage.text(context, "Text color", "لون النص") else AppLanguage.text(context, "Highlight", "تمييز"),
-                                color = AmoledPalette.TextSecondary, fontSize = 11.sp
-                            )
+                            Text(if (showColorPickerForText) AppLanguage.text(context, "Text color", "لون النص") else AppLanguage.text(context, "Highlight", "تمييز"), color = AmoledPalette.TextSecondary, fontSize = 11.sp)
                             activePalette.forEach { (hex, composeColor) ->
                                 Box(
-                                    modifier = Modifier.size(28.dp).clip(CircleShape)
-                                        .background(composeColor)
-                                        .border(1.dp, AmoledPalette.Border, CircleShape)
+                                    modifier = Modifier.size(28.dp).clip(CircleShape).background(composeColor).border(1.dp, AmoledPalette.Border, CircleShape)
                                         .clickable {
-                                            if (showColorPickerForText) {
-                                                webViewRef?.evaluateJavascript("document.execCommand('foreColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
-                                                showColorPickerForText = false
-                                            } else {
-                                                webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "document.execCommand('hiliteColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
-                                                showHighlightPicker = false
-                                            }
+                                            if (showColorPickerForText) webViewRef?.evaluateJavascript("runEditorCommand('foreColor', '$hex');", null)
+                                            else webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "runEditorCommand('hiliteColor', '$hex');", null)
+                                            closePickers()
                                         },
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    if (hex == "transparent") {
-                                        Icon(Icons.Default.FormatColorReset, contentDescription = AppLanguage.text(context, "Remove highlight", "إزالة التمييز"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(16.dp))
-                                    }
+                                    if (hex == "transparent") Icon(Icons.Default.FormatColorReset, contentDescription = AppLanguage.text(context, "Remove highlight", "إزالة التمييز"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(16.dp))
                                 }
                             }
                         }
                     }
                 }
-
-                Surface(
-                    shape = RoundedCornerShape(22.dp),
-                    color = AmoledPalette.Card,
-                    border = BorderStroke(1.dp, AmoledPalette.Border),
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 5.dp, vertical = 5.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(onClick = { showImageSourceDialog = true }) {
-                            Icon(Icons.Default.Image, contentDescription = AppLanguage.text(context, "Insert image", "إدراج صورة"), tint = AmoledPalette.TextPrimary)
+                Surface(shape = RoundedCornerShape(22.dp), color = AmoledPalette.Card, border = BorderStroke(1.dp, AmoledPalette.Border), modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp)) {
+                    val groupDivider: @Composable () -> Unit = {
+                        Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(AmoledPalette.Border))
+                    }
+                    val compactTextButtonModifier = Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
+                    val compactTextButtonPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                    Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 5.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
+                        // Group 1 — Style
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isBoldActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('bold');", null) }) {
+                            Text("B", color = if (isBoldActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                         }
-                        IconButton(onClick = { webViewRef?.evaluateJavascript("insertChecklistItem();", null) }) {
-                            Icon(Icons.Default.CheckBox, contentDescription = AppLanguage.text(context, "Checklist", "قائمة مهام"), tint = AmoledPalette.TextPrimary)
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isItalicActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('italic');", null) }) {
+                            Text("I", color = if (isItalicActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
-                        IconButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (showHighlightPicker) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { showHighlightPicker = !showHighlightPicker; showColorPickerForText = false }
-                        ) {
-                            Icon(Icons.Default.BorderColor, contentDescription = AppLanguage.text(context, "Highlight text", "تمييز النص"), tint = if (showHighlightPicker) AmoledPalette.PinAmber else AmoledPalette.TextPrimary)
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isUnderlineActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('underline');", null) }) {
+                            Text("U", color = if (isUnderlineActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
-                        IconButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (showColorPickerForText) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { showColorPickerForText = !showColorPickerForText; showHighlightPicker = false }
-                        ) {
-                            Icon(Icons.Default.FormatColorText, contentDescription = AppLanguage.text(context, "Text color", "لون النص"), tint = if (showColorPickerForText) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isStrikeActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('strikeThrough');", null) }) {
+                            Text("S", color = if (isStrikeActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.LineThrough, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
-                        TextButton(
-                            enabled = fontSizeLevel < 7,
-                            onClick = { if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged(); syncFormattingState();", null) } }
-                        ) {
+                        groupDivider()
+                        // Group 2 — Size & Color
+                        TextButton(modifier = compactTextButtonModifier, contentPadding = compactTextButtonPadding, enabled = fontSizeLevel > 1, onClick = { closePickers(); if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
+                            Text("A-", color = if (fontSizeLevel <= 1) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        }
+                        Text("$fontSizeLevel", color = AmoledPalette.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 2.dp))
+                        TextButton(modifier = compactTextButtonModifier, contentPadding = compactTextButtonPadding, enabled = fontSizeLevel < 7, onClick = { closePickers(); if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
                             Text("A+", color = if (fontSizeLevel >= 7) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
-                        val isMinFont = fontSizeLevel <= 1
-                        TextButton(
-                            enabled = !isMinFont,
-                            onClick = { if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged();", null) } }
-                        ) {
-                            Text("A-", color = if (isMinFont) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (showColorPickerForText) AmoledPalette.AccentMuted else Color.Transparent), onClick = { showColorPickerForText = !showColorPickerForText; showHighlightPicker = false }) {
+                            Icon(Icons.Default.FormatColorText, contentDescription = AppLanguage.text(context, "Text color", "لون النص"), tint = if (showColorPickerForText) AmoledPalette.Accent else AmoledPalette.TextPrimary)
                         }
-                        TextButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (isBoldActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('bold'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) { Text("B", color = if (isBoldActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp) }
-                        TextButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (isItalicActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('italic'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) { Text("I", color = if (isItalicActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp) }
-                        TextButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (isUnderlineActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('underline'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) { Text("U", color = if (isUnderlineActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp) }
-                        IconButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (isBulletListActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('insertUnorderedList'); notifyEditorChanged(); syncFormattingState();", null) }
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = AppLanguage.text(context, "Bulleted list", "قائمة نقطية"), tint = if (isBulletListActive) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (showHighlightPicker) AmoledPalette.AccentMuted else Color.Transparent), onClick = { showHighlightPicker = !showHighlightPicker; showColorPickerForText = false }) {
+                            Icon(Icons.Default.BorderColor, contentDescription = AppLanguage.text(context, "Highlight text", "تمييز النص"), tint = if (showHighlightPicker) AmoledPalette.PinAmber else AmoledPalette.TextPrimary)
                         }
-                        TextButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (textDirection == "rtl") AmoledPalette.AccentMuted else Color.Transparent)
-                                .semantics { contentDescription = AppLanguage.text(context, "Right-to-left text direction", "اتجاه النص من اليمين إلى اليسار") },
-                            onClick = { textDirection = "rtl"; alignState = 0; webViewRef?.evaluateJavascript("setTextDirection('rtl');", null) }
-                        ) { Text("RTL", color = if (textDirection == "rtl") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                        TextButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (textDirection == "ltr") AmoledPalette.AccentMuted else Color.Transparent)
-                                .semantics { contentDescription = AppLanguage.text(context, "Left-to-right text direction", "اتجاه النص من اليسار إلى اليمين") },
-                            onClick = { textDirection = "ltr"; alignState = 2; webViewRef?.evaluateJavascript("setTextDirection('ltr');", null) }
-                        ) { Text("LTR", color = if (textDirection == "ltr") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp) }
-                        IconButton(
-                            modifier = Modifier.clip(AmoledPillShape).background(if (alignState != 2) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = {
-                                alignState = (alignState + 1) % 3
-                                val cmd = when (alignState) { 0 -> "justifyRight"; 1 -> "justifyCenter"; else -> "justifyLeft" }
-                                webViewRef?.evaluateJavascript("document.execCommand('$cmd'); notifyEditorChanged(); syncFormattingState();", null)
-                            }
-                        ) {
-                            val icon = when (alignState) { 0 -> Icons.AutoMirrored.Filled.FormatAlignRight; 1 -> Icons.Default.FormatAlignCenter; else -> Icons.AutoMirrored.Filled.FormatAlignLeft }
-                            Icon(icon, contentDescription = AppLanguage.text(context, "Alignment", "المحاذاة"), tint = if (alignState != 2) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape), onClick = { closePickers(); fontSizeLevel = 3; webViewRef?.evaluateJavascript("clearFormatting();", null) }) {
+                            Icon(Icons.Default.FormatClear, contentDescription = AppLanguage.text(context, "Clear formatting", "مسح التنسيق"), tint = AmoledPalette.TextPrimary)
+                        }
+                        groupDivider()
+                        // Group 3 — Lists & Media
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (isChecklistActive) AmoledPalette.AccentMuted else Color.Transparent), onClick = { closePickers(); webViewRef?.evaluateJavascript("insertChecklistItem();", null) }) {
+                            Icon(Icons.Default.CheckBox, contentDescription = AppLanguage.text(context, "Checklist", "قائمة مهام"), tint = if (isChecklistActive) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        }
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (isBulletListActive) AmoledPalette.AccentMuted else Color.Transparent), onClick = { closePickers(); webViewRef?.evaluateJavascript("toggleListCommand('insertUnorderedList');", null) }) {
+                            Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = AppLanguage.text(context, "Bullet list", "قائمة نقطية"), tint = if (isBulletListActive) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        }
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (isNumberedListActive) AmoledPalette.AccentMuted else Color.Transparent), onClick = { closePickers(); webViewRef?.evaluateJavascript("toggleListCommand('insertOrderedList');", null) }) {
+                            Icon(Icons.Default.FormatListNumbered, contentDescription = AppLanguage.text(context, "Numbered list", "قائمة مرقّمة"), tint = if (isNumberedListActive) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        }
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape), onClick = { closePickers(); showImageSourceDialog = true }) {
+                            Icon(Icons.Default.Image, contentDescription = AppLanguage.text(context, "Insert image", "إدراج صورة"), tint = AmoledPalette.TextPrimary)
+                        }
+                        groupDivider()
+                        // Group 4 — Layout
+                        IconButton(modifier = Modifier.size(36.dp).clip(AmoledPillShape).background(if (alignState != defaultAlignForDirection) AmoledPalette.AccentMuted else Color.Transparent), onClick = {
+                            closePickers()
+                            alignState = (alignState + 1) % 3
+                            val cmd = when (alignState) { 0 -> "justifyRight"; 1 -> "justifyCenter"; else -> "justifyLeft" }
+                            webViewRef?.evaluateJavascript("runEditorCommand('$cmd');", null)
+                        }) {
+                            @Suppress("DEPRECATION")
+                            val icon = when (alignState) { 0 -> Icons.Filled.FormatAlignRight; 1 -> Icons.Default.FormatAlignCenter; else -> Icons.Filled.FormatAlignLeft }
+                            Icon(icon, contentDescription = AppLanguage.text(context, "Alignment", "المحاذاة"), tint = if (alignState != defaultAlignForDirection) AmoledPalette.Accent else AmoledPalette.TextPrimary)
+                        }
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (textDirection == "rtl") AmoledPalette.AccentMuted else Color.Transparent).semantics { contentDescription = AppLanguage.text(context, "Right-to-left text direction", "اتجاه النص من اليمين إلى اليسار") }, contentPadding = compactTextButtonPadding, onClick = { closePickers(); textDirection = "rtl"; alignState = 0; webViewRef?.evaluateJavascript("setTextDirection('rtl');", null) }) {
+                            Text("RTL", color = if (textDirection == "rtl") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
+                        }
+                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (textDirection == "ltr") AmoledPalette.AccentMuted else Color.Transparent).semantics { contentDescription = AppLanguage.text(context, "Left-to-right text direction", "اتجاه النص من اليسار إلى اليمين") }, contentPadding = compactTextButtonPadding, onClick = { closePickers(); textDirection = "ltr"; alignState = 2; webViewRef?.evaluateJavascript("setTextDirection('ltr');", null) }) {
+                            Text("LTR", color = if (textDirection == "ltr") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
                 }
-
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.Center,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        AppLanguage.text(context, "Words: $wordCount", "الكلمات: $wordCount"),
-                        color = AmoledPalette.TextMuted, fontSize = 11.sp
-                    )
+                Row(modifier = Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp), horizontalArrangement = Arrangement.Center, verticalAlignment = Alignment.CenterVertically) {
+                    Text(AppLanguage.text(context, "Words: $wordCount", "الكلمات: $wordCount"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
                     Text("  ·  ", color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                    Text(
-                        AppLanguage.text(context, "Characters: $charCount", "الأحرف: $charCount"),
-                        color = AmoledPalette.TextSecondary, fontSize = 11.sp
-                    )
+                    Text(AppLanguage.text(context, "Characters: $charCount", "الأحرف: $charCount"), color = AmoledPalette.TextSecondary, fontSize = 11.sp)
                     Text("  ·  ", color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                    Text(
-                        AppLanguage.text(context, "Reading: ~${readingTimeSec}s", "القراءة: نحو ${readingTimeSec}ث"),
-                        color = AmoledPalette.TextMuted, fontSize = 11.sp
-                    )
+                    Text(AppLanguage.text(context, "Reading: ${formatReadingTime(context, readingTimeSec)}", "القراءة: ${formatReadingTime(context, readingTimeSec)}"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
                 }
             }
         }
@@ -640,7 +690,11 @@ fun NoteEditorScreen(
                         settings.blockNetworkLoads = true
                         settings.blockNetworkImage = true
                         setBackgroundColor(android.graphics.Color.BLACK)
-                        webViewClient = WebViewClient()
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+                            @Suppress("DEPRECATION")
+                            override fun shouldOverrideUrlLoading(view: WebView?, url: String?): Boolean = true
+                        }
 
                         val editorWebView = this
                         addJavascriptInterface(object {
@@ -648,19 +702,22 @@ fun NoteEditorScreen(
                             fun onContentChanged(html: String, text: String) {
                                 latestHtml.set(html)
                                 latestPlainText.set(text)
-                                Handler(Looper.getMainLooper()).post {
+                                mainHandler.post {
                                     htmlContent = html
                                     plainText = text
                                 }
                             }
 
                             @JavascriptInterface
-                            fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, bulletList: Boolean, align: String, fontSize: Int) {
-                                Handler(Looper.getMainLooper()).post {
+                            fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, strikeThrough: Boolean, bulletList: Boolean, numberedList: Boolean, checklist: Boolean, align: String, fontSize: Int) {
+                                mainHandler.post {
                                     isBoldActive = bold
                                     isItalicActive = italic
                                     isUnderlineActive = underline
+                                    isStrikeActive = strikeThrough
                                     isBulletListActive = bulletList
+                                    isNumberedListActive = numberedList
+                                    isChecklistActive = checklist
                                     alignState = when (align) { "right" -> 0; "center" -> 1; else -> 2 }
                                     fontSizeLevel = fontSize.coerceIn(1, 7)
                                 }
@@ -668,7 +725,7 @@ fun NoteEditorScreen(
 
                             @JavascriptInterface
                             fun requestKeyboard() {
-                                Handler(Looper.getMainLooper()).post {
+                                mainHandler.post {
                                     editorWebView.requestFocus()
                                     val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                                     imm.showSoftInput(editorWebView, InputMethodManager.SHOW_IMPLICIT)
@@ -677,7 +734,7 @@ fun NoteEditorScreen(
                         }, "AndroidBridge")
 
                         val initialBase64 = Base64.encodeToString(
-                            note.htmlContent.toByteArray(Charsets.UTF_8),
+                            sanitizeEditorHtml(note.htmlContent).toByteArray(Charsets.UTF_8),
                             Base64.NO_WRAP
                         )
 
@@ -701,6 +758,7 @@ fun NoteEditorScreen(
                                     outline: none;
                                 }
                                 ::selection { background: rgba(56, 189, 248, 0.28); }
+                                ul, ol { padding-inline-start: 22px; margin: 6px 0; }
                                 img {
                                     max-width: 100%;
                                     border-radius: 8px;
@@ -833,6 +891,29 @@ fun NoteEditorScreen(
                                 }
 
                                 let editorChangeTimer = null;
+                                let savedSelectionRange = null;
+                                let pendingFontSize = null;
+                                function saveCurrentSelection() {
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0) return;
+                                    const range = selection.getRangeAt(0);
+                                    if (editor.contains(range.commonAncestorContainer)) savedSelectionRange = range.cloneRange();
+                                }
+                                function ensureEditorFocus() {
+                                    editor.focus();
+                                    const selection = window.getSelection();
+                                    const inside = selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer);
+                                    if (inside) return;
+                                    if (savedSelectionRange && editor.contains(savedSelectionRange.commonAncestorContainer)) {
+                                        selection.removeAllRanges();
+                                        selection.addRange(savedSelectionRange.cloneRange());
+                                    } else {
+                                        const range = document.createRange();
+                                        range.selectNodeContents(editor);
+                                        range.collapse(false);
+                                        if (selection) { selection.removeAllRanges(); selection.addRange(range); }
+                                    }
+                                }
                                 function notifyEditorChanged(debounce) {
                                     if (debounce) {
                                         if (editorChangeTimer !== null) clearTimeout(editorChangeTimer);
@@ -843,27 +924,58 @@ fun NoteEditorScreen(
                                     AndroidBridge.onContentChanged(serializeEditorHtml(), editor.innerText || editor.textContent || "");
                                 }
                                 function flushEditorChanges() { notifyEditorChanged(false); }
-                                function syncFormattingState() {
-                                    const fontSize = parseInt(document.queryCommandValue('fontSize'), 10);
-                                    let align = 'left';
+                                function syncFormattingState(fromFontSizeAction) {
+                                    const parsed = parseInt(document.queryCommandValue('fontSize'), 10);
+                                    const sel = window.getSelection();
+                                    const isCollapsed = !sel || sel.rangeCount === 0 || sel.isCollapsed;
+                                    let reportedSize;
+                                    if (fromFontSizeAction && pendingFontSize !== null) reportedSize = pendingFontSize;
+                                    else if (isCollapsed && pendingFontSize !== null && Number.isNaN(parsed)) reportedSize = pendingFontSize;
+                                    else if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 7) { pendingFontSize = null; reportedSize = parsed; }
+                                    else reportedSize = pendingFontSize !== null ? pendingFontSize : 3;
+                                    const defaultAlign = (editor.getAttribute('dir') === 'rtl') ? 'right' : 'left';
+                                    let align = defaultAlign;
                                     if (document.queryCommandState('justifyCenter')) align = 'center';
                                     else if (document.queryCommandState('justifyRight')) align = 'right';
                                     else if (document.queryCommandState('justifyLeft')) align = 'left';
                                     AndroidBridge.onFormattingStateChanged(
                                         document.queryCommandState('bold'), document.queryCommandState('italic'),
-                                        document.queryCommandState('underline'), document.queryCommandState('insertUnorderedList'),
-                                        align, Number.isNaN(fontSize) ? 3 : fontSize
+                                        document.queryCommandState('underline'), document.queryCommandState('strikeThrough'),
+                                        document.queryCommandState('insertUnorderedList'), document.queryCommandState('insertOrderedList'),
+                                        !!getCurrentTodoLabel(), align, reportedSize
                                     );
                                 }
                                 let formattingSyncTimer = null;
                                 document.addEventListener('selectionchange', function() {
+                                    saveCurrentSelection();
                                     if (formattingSyncTimer !== null) clearTimeout(formattingSyncTimer);
                                     formattingSyncTimer = setTimeout(function() { formattingSyncTimer = null; syncFormattingState(); }, 80);
                                 });
+                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { editor.addEventListener(name, saveCurrentSelection); });
+                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { document.addEventListener(name, saveCurrentSelection); });
+                                window.addEventListener('blur', function() { saveCurrentSelection(); flushEditorChanges(); });
+                                document.addEventListener('visibilitychange', function() { if (document.hidden) flushEditorChanges(); });
 
                                 function setTextDirection(direction) {
-                                    editor.setAttribute("dir", direction);
+                                    document.documentElement.setAttribute('dir', direction);
+                                    editor.setAttribute('dir', direction);
                                     editor.style.direction = direction;
+                                    editor.style.textAlign = '';
+                                    ensureEditorFocus();
+                                    const selection = window.getSelection();
+                                    if (selection && selection.rangeCount > 0) {
+                                        let node = selection.anchorNode;
+                                        if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+                                        const block = node && node.closest ? node.closest('div, p, li, blockquote') : null;
+                                        if (block && editor.contains(block)) {
+                                            const currentAlign = (block.style.textAlign || '').toLowerCase();
+                                            if ((direction === 'rtl' && currentAlign === 'left') || (direction === 'ltr' && currentAlign === 'right')) block.style.textAlign = direction === 'rtl' ? 'right' : 'left';
+                                            else if (currentAlign) {
+                                                block.style.removeProperty('text-align');
+                                                if (!block.getAttribute('style') || !block.getAttribute('style').trim()) block.removeAttribute('style');
+                                            }
+                                        }
+                                    }
                                     notifyEditorChanged();
                                     syncFormattingState();
                                 }
@@ -879,6 +991,29 @@ fun NoteEditorScreen(
                                     return label && editor.contains(label) ? label : null;
                                 }
 
+                                function runEditorCommand(cmd, value) {
+                                    ensureEditorFocus();
+                                    document.execCommand(cmd, false, value === undefined ? null : value);
+                                    saveCurrentSelection();
+                                    notifyEditorChanged();
+                                    syncFormattingState();
+                                }
+                                function applyFontSize(level) {
+                                    level = Math.max(1, Math.min(7, parseInt(level, 10) || 3));
+                                    ensureEditorFocus();
+                                    pendingFontSize = level;
+                                    document.execCommand('fontSize', false, String(level));
+                                    notifyEditorChanged();
+                                    syncFormattingState(true);
+                                }
+                                function toggleListCommand(listCmd) {
+                                    ensureEditorFocus();
+                                    const currentLabel = getCurrentTodoLabel();
+                                    if (currentLabel !== null) exitTodoAt(currentLabel.closest('.todo-item'));
+                                    document.execCommand(listCmd, false, null);
+                                    notifyEditorChanged();
+                                    syncFormattingState();
+                                }
                                 function focusEditable(element, atStart) {
                                     if (!element) return;
                                     editor.focus();
@@ -943,11 +1078,21 @@ fun NoteEditorScreen(
                                 }
 
                                 function insertChecklistItem() {
+                                    ensureEditorFocus();
+                                    const selectionForList = window.getSelection();
+                                    if (selectionForList && selectionForList.rangeCount > 0) {
+                                        let listNode = selectionForList.getRangeAt(0).startContainer;
+                                        if (listNode && listNode.nodeType === Node.TEXT_NODE) listNode = listNode.parentElement;
+                                        const list = listNode && listNode.closest ? listNode.closest('ul, ol') : null;
+                                        if (list && editor.contains(list)) document.execCommand(list.tagName.toLowerCase() === 'ol' ? 'insertOrderedList' : 'insertUnorderedList', false, null);
+                                    }
                                     const currentLabel = getCurrentTodoLabel();
                                     const currentTask = currentLabel ? currentLabel.closest(".todo-item") : null;
 
                                     if (currentTask && (currentLabel.textContent || "").trim().length === 0) {
                                         exitTodoAt(currentTask);
+                                        syncFormattingState();
+                                        AndroidBridge.requestKeyboard();
                                         return;
                                     }
 
@@ -972,6 +1117,8 @@ fun NoteEditorScreen(
 
                                     focusEditable(created.label, true);
                                     notifyEditorChanged();
+                                    syncFormattingState();
+                                    AndroidBridge.requestKeyboard();
                                 }
 
                                 function splitTodoAtCaret(label, currentTask) {
@@ -1017,7 +1164,10 @@ fun NoteEditorScreen(
                                 syncFormattingState();
 
                                 editor.addEventListener("input", function() {
+                                    pendingFontSize = null;
+                                    saveCurrentSelection();
                                     notifyEditorChanged(true);
+                                    syncFormattingState();
                                 });
 
                                 editor.addEventListener("change", function(event) {
@@ -1069,24 +1219,38 @@ fun NoteEditorScreen(
                                 });
 
                                 function clearHighlight() {
+                                    ensureEditorFocus();
                                     document.execCommand('hiliteColor', false, 'transparent');
                                     document.execCommand('backColor', false, 'transparent');
                                     const selection = window.getSelection();
-                                    if (!selection || selection.rangeCount === 0) return;
-                                    let node = selection.anchorNode;
-                                    if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
-                                    while (node && node !== editor) {
-                                        if (node.style && node.style.backgroundColor) {
-                                            node.style.removeProperty('background-color');
-                                            if (!node.getAttribute('style') || !node.getAttribute('style').trim()) node.removeAttribute('style');
-                                        }
-                                        node = node.parentElement;
+                                    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+                                    const range = selection.getRangeAt(0);
+                                    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_ELEMENT);
+                                    const affected = [];
+                                    let element;
+                                    while ((element = walker.nextNode())) {
+                                        if (!element.style || !element.style.backgroundColor) continue;
+                                        try { if (range.intersectsNode(element)) affected.push(element); } catch (_) {}
                                     }
+                                    affected.forEach(function(item) {
+                                        item.style.removeProperty('background-color');
+                                        if (!item.getAttribute('style') || !item.getAttribute('style').trim()) item.removeAttribute('style');
+                                    });
+                                }
+                                function clearFormatting() {
+                                    ensureEditorFocus();
+                                    document.execCommand('removeFormat', false, null);
+                                    clearHighlight();
+                                    pendingFontSize = 3;
+                                    document.execCommand('fontSize', false, '3');
+                                    notifyEditorChanged();
+                                    syncFormattingState(true);
                                 }
                                 function insertBase64Image(src) {
-                                    editor.focus();
+                                    ensureEditorFocus();
                                     const html = '<img src="' + src + '" /><br>';
                                     document.execCommand('insertHTML', false, html);
+                                    saveCurrentSelection();
                                     notifyEditorChanged();
                                 }
                             </script>
@@ -1108,15 +1272,20 @@ fun NoteEditorScreen(
     if (showImageSourceDialog) {
         AlertDialog(
             onDismissRequest = { showImageSourceDialog = false },
+            shape = AmoledDialogShape,
             containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = { Text(AppLanguage.text(context, "Insert Image", "إدراج صورة"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AmoledPalette.Border),
                         colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated),
                         onClick = {
                             showImageSourceDialog = false
+                            onPickerStateChange(true)
                             galleryImageLauncher.launch(arrayOf("image/*"))
                         }
                     ) {
@@ -1126,9 +1295,12 @@ fun NoteEditorScreen(
                     }
                     Button(
                         modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF2C2C2C)),
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, AmoledPalette.Border),
+                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated),
                         onClick = {
                             showImageSourceDialog = false
+                            onPickerStateChange(true)
                             cameraImageLauncher.launch(null)
                         }
                     ) {
@@ -1150,7 +1322,9 @@ fun NoteEditorScreen(
     if (showPrivatePdfWarning) {
         AlertDialog(
             onDismissRequest = { showPrivatePdfWarning = false },
-            containerColor = Color(0xFF1E1E1E),
+            shape = AmoledDialogShape,
+            containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
             title = {
                 Text(AppLanguage.text(context, "Export private note?", "تصدير الملاحظة الخاصة؟"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold)
             },
@@ -1161,16 +1335,17 @@ fun NoteEditorScreen(
                 )
             },
             confirmButton = {
-                TextButton(onClick = {
-                    showPrivatePdfWarning = false
-                    launchPdfExport()
-                }) {
-                    Text(AppLanguage.text(context, "Continue", "متابعة"), color = AmoledPalette.Accent)
+                Button(
+                    onClick = { showPrivatePdfWarning = false; launchPdfExport() },
+                    shape = RoundedCornerShape(50),
+                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
+                ) {
+                    Text(AppLanguage.text(context, "Continue", "متابعة"), color = AmoledPalette.OnAccent, fontWeight = FontWeight.Bold)
                 }
             },
             dismissButton = {
                 TextButton(onClick = { showPrivatePdfWarning = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextMuted)
+                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
                 }
             }
         )
