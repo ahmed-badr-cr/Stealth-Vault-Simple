@@ -28,6 +28,20 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Set Application Version Name
+        shell: bash
+        run: |
+          APP_VERSION_NAME="$(sed -nE 's/^[[:space:]]*versionName[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$APP_VERSION_NAME" ]; then
+            APP_VERSION_NAME="1.0.0"
+          fi
+          echo "APP_VERSION_NAME=$APP_VERSION_NAME" >> "$GITHUB_ENV"
+
       - name: Install Android SDK Packages
         env:
           ANDROID_HOME: /usr/local/lib/android/sdk
@@ -37,6 +51,9 @@ jobs:
           echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platform-tools" "platforms;android-34" "build-tools;34.0.0"
+
+      - name: Run JVM Unit Tests
+        run: gradle testDebugUnitTest --stacktrace
 
       - name: Prepare Persistent Signing Key
         env:
@@ -52,10 +69,6 @@ jobs:
           test -s "$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks"
           echo "VAULT_KEYSTORE_FILE=$RUNNER_TEMP/vaultsimple-signing/vaultsimple-upload.jks" >> "$GITHUB_ENV"
 
-      - name: Run JVM Unit Tests
-        run: |
-          if [ -f "./gradlew" ]; then chmod +x ./gradlew && ./gradlew testDebugUnitTest --no-daemon --stacktrace; else gradle testDebugUnitTest --no-daemon --stacktrace; fi
-
       - name: Build Release APK
         env:
           VAULT_KEYSTORE_PASSWORD: ${{ secrets.VAULT_KEYSTORE_PASSWORD }}
@@ -67,12 +80,13 @@ jobs:
             echo "::error::One or more persistent signing secrets are missing."
             exit 1
           fi
-          if [ -f "./gradlew" ]; then
-            chmod +x ./gradlew
-            ./gradlew assembleRelease --no-daemon --stacktrace
-          else
-            gradle assembleRelease --no-daemon --stacktrace
-          fi
+          gradle assembleRelease --stacktrace
+
+      - name: Clean Up Temporary Signing Keystore
+        if: always()
+        run: |
+          rm -f "${VAULT_KEYSTORE_FILE:-}"
+          rm -rf "$RUNNER_TEMP/vaultsimple-signing"
 
       - name: Verify Release APK Signature
         env:
@@ -91,7 +105,7 @@ jobs:
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Stealth-Vault-Simple-v1.0.0-Release-APK
+          name: Stealth-Vault-Simple-v${{ env.APP_VERSION_NAME }}-Release-APK
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 3
