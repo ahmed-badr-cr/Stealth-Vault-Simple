@@ -689,14 +689,17 @@ fun NoteEditorScreen(
                                     min-height: 100%;
                                     background-color: #000000;
                                     color: #F4F7FA;
-                                    caret-color: #38BDF8;\n                                    line-height: 1.6;\n                                    font-family: sans-serif;
+                                    caret-color: #38BDF8;
+                                    line-height: 1.6;
+                                    font-family: sans-serif;
                                     font-size: 16px;
                                     padding: 16px;
                                     margin: 0;
                                     min-height: 90vh;
                                     outline: none;
                                 }
-                                ::selection { background: rgba(56, 189, 248, 0.28); }\n                                img {
+                                ::selection { background: rgba(56, 189, 248, 0.28); }
+                                img {
                                     max-width: 100%;
                                     border-radius: 8px;
                                     margin: 8px 0;
@@ -1129,7 +1132,7 @@ fun NoteEditorScreen(
                     ) {
                         Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = AmoledPalette.Accent)
                         Spacer(Modifier.width(10.dp))
-                        Text(AppLanguage.text(context, "Take a New Photo", "التقاط صورة جديدة"), color = Color.White)
+                        Text(AppLanguage.text(context, "Take a New Photo", "التقاط صورة جديدة"), color = AmoledPalette.TextPrimary)
                     }
                 }
             },
@@ -1147,7 +1150,7 @@ fun NoteEditorScreen(
             onDismissRequest = { showPrivatePdfWarning = false },
             containerColor = Color(0xFF1E1E1E),
             title = {
-                Text(AppLanguage.text(context, "Export private note?", "تصدير الملاحظة الخاصة؟"), color = Color.White, fontWeight = FontWeight.Bold)
+                Text(AppLanguage.text(context, "Export private note?", "تصدير الملاحظة الخاصة؟"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold)
             },
             text = {
                 Text(
