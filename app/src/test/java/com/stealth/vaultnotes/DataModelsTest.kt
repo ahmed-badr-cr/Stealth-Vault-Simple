@@ -147,4 +147,58 @@ class DataModelsTest {
         assertFalse(file.isTrashed)
         assertNull(file.trashedAt)
     }
+
+    @Test
+    fun isSafeBlobFileName_rejectsUnsafeNamesAndAcceptsValidNames() {
+        listOf(null, "", "   ", ".", "..", "a/b", "a\\b", "bad\u0000name").forEach {
+            assertFalse(isSafeBlobFileName(it))
+        }
+        assertTrue(isSafeBlobFileName("photo_123.jpg"))
+    }
+
+    @Test
+    fun sanitizeVaultFileItem_repairsNullableAndInvalidMetadata() {
+        val raw = Gson().fromJson(
+            """{"id":null,"originalName":null,"encryptedFileName":"safe.jpg","mimeType":null,"mediaType":"PHOTO","sizeBytes":-8,"addedAt":0,"subFolder":"العام"}""",
+            VaultFileItem::class.java
+        )
+        val clean = StorageRepository.sanitizeVaultFileItem(raw)
+        assertNotNull(clean)
+        assertTrue(clean!!.id.isNotBlank())
+        assertEquals("Unnamed file", clean.originalName)
+        assertEquals("application/octet-stream", clean.mimeType)
+        assertEquals("General", clean.subFolder)
+        assertEquals(0L, clean.sizeBytes)
+        assertTrue(clean.addedAt > 0L)
+    }
+
+    @Test
+    fun sanitizeVaultFileItem_repairsBlankMetadata() {
+        val raw = Gson().fromJson(
+            """{"id":" ","originalName":" ","encryptedFileName":"safe.jpg","mimeType":" ","mediaType":"PHOTO","sizeBytes":1,"addedAt":1,"subFolder":" "}""",
+            VaultFileItem::class.java
+        )
+        val clean = StorageRepository.sanitizeVaultFileItem(raw)
+        assertNotNull(clean)
+        assertTrue(clean!!.id.isNotBlank())
+        assertEquals("Unnamed file", clean.originalName)
+        assertEquals("application/octet-stream", clean.mimeType)
+        assertEquals("General", clean.subFolder)
+    }
+
+    @Test
+    fun sanitizeVaultFileItem_rejectsUnsafeBlobNameAndNullMediaType() {
+        val unsafe = Gson().fromJson("""{"encryptedFileName":"../escape","mediaType":"PHOTO"}""", VaultFileItem::class.java)
+        val missingType = Gson().fromJson("""{"encryptedFileName":"safe.jpg","mediaType":null}""", VaultFileItem::class.java)
+        assertNull(StorageRepository.sanitizeVaultFileItem(unsafe))
+        assertNull(StorageRepository.sanitizeVaultFileItem(missingType))
+    }
+
+    @Test
+    fun sanitizeNote_nonPositiveUpdatedAtBecomesPositive() {
+        listOf(0L, -1L).forEach { timestamp ->
+            val raw = Gson().fromJson("""{"updatedAt":$timestamp}""", NoteItem::class.java)
+            assertTrue(StorageRepository.sanitizeNote(raw).updatedAt > 0L)
+        }
+    }
 }

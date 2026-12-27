@@ -117,7 +117,7 @@ object VaultTransferManager {
         // one journal, and one foreground lifecycle active at a time.
         if (SecurityCrypto.hasActiveTransfers()) return false
         val key = try {
-            SecurityCrypto.captureTransferKey(context, journal.id)
+            SecurityCrypto.captureTransferKey(journal.id)
         } catch (_: Exception) {
             return false
         }
@@ -143,30 +143,38 @@ object VaultTransferManager {
             key,
             gson.toJson(journal).toByteArray(Charsets.UTF_8)
         )
-        val temp = File(file.parentFile, file.name + ".tmp")
+        val temp = File(file.parentFile, file.name + "." + UUID.randomUUID() + ".tmp")
         val backup = File(file.parentFile, file.name + ".bak")
-        temp.writeBytes(encrypted)
-        FileOutputStreamSync.sync(temp)
         try {
-            Files.move(
-                temp.toPath(),
-                file.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING
-            )
-            backup.delete()
-        } catch (_: Exception) {
-            if (file.exists()) {
-                if (backup.exists()) backup.delete()
-                check(file.renameTo(backup)) { "Unable to preserve previous transfer journal" }
+            java.io.FileOutputStream(temp).use { output ->
+                output.write(encrypted)
+                output.flush()
+                output.fd.sync()
             }
             try {
-                check(temp.renameTo(file)) { "Unable to finalize transfer journal" }
+                Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
                 backup.delete()
-            } catch (e: Exception) {
-                if (backup.exists()) backup.renameTo(file)
-                throw e
+            } catch (_: Exception) {
+                if (file.exists()) {
+                    if (backup.exists()) backup.delete()
+                    check(file.renameTo(backup)) { "Unable to preserve previous transfer journal" }
+                }
+                try {
+                    check(temp.renameTo(file)) { "Unable to finalize transfer journal" }
+                    backup.delete()
+                } catch (e: Exception) {
+                    if (backup.exists()) backup.renameTo(file)
+                    throw e
+                }
             }
+        } catch (e: Exception) {
+            if (temp.exists()) temp.delete()
+            throw e
         }
     }
 
@@ -185,7 +193,7 @@ object VaultTransferManager {
      * retry deletion of the original. Incomplete exports are removed from the target.
      */
     fun recoverPending(context: Context) {
-        val key = SecurityCrypto.activeTransferKey(context)
+        val key = SecurityCrypto.activeTransferKey()
         context.filesDir.listFiles()?.filter {
             it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc.bak")
         }?.forEach { backup ->
@@ -218,14 +226,18 @@ object VaultTransferManager {
                         if (prefix != null) {
                             val committed = index.any { it.encryptedFileName.startsWith(prefix) }
                             if (committed) {
-                                entry.sourceUri?.let { uri ->
-                                    if (!SecurityCrypto.deleteOriginalDocument(context, Uri.parse(uri))) {
-                                        cleanupComplete = false
+                                if (entry.state != "ORIGINAL_DELETED") {
+                                    entry.sourceUri?.let { source ->
+                                        val uri = Uri.parse(source)
+                                        val exists = runCatching { DocumentFile.fromSingleUri(context, uri)?.exists() == true }.getOrDefault(false)
+                                        if (exists) SecurityCrypto.deleteOriginalDocument(context, uri)
                                     }
                                 }
                             } else {
-                                blobDir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach {
-                                    if (it.exists() && !it.delete() && it.exists()) cleanupComplete = false
+                                blobDir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { candidate ->
+                                    StorageRepository.resolveSafeBlobFile(context, candidate.name)?.let { safe ->
+                                        if (safe.exists() && !safe.delete() && safe.exists()) cleanupComplete = false
+                                    }
                                 }
                             }
                         }
@@ -235,44 +247,47 @@ object VaultTransferManager {
                     val destination = journal.destinationTreeUri?.let {
                         DocumentFile.fromTreeUri(context, Uri.parse(it))
                     }
+                    val destinationFiles = destination?.listFiles().orEmpty()
                     journal.entries.forEach { entry ->
                         val item = journal.selectedItems.firstOrNull { it.id == entry.itemId }
                         when (entry.state) {
                             "COPYING", "PENDING", "FAILED" -> {
-                                entry.targetUri?.let {
-                                    if (!deleteDocument(context, Uri.parse(it))) cleanupComplete = false
+                                entry.targetUri?.let { target ->
+                                    val uri = Uri.parse(target)
+                                    val exists = runCatching { DocumentFile.fromSingleUri(context, uri)?.exists() == true }.getOrDefault(false)
+                                    if (exists && !deleteDocument(context, uri)) cleanupComplete = false
                                 }
                                 entry.temporaryName?.let { name ->
-                                    destination?.listFiles()?.filter { it.name == name }?.forEach {
+                                    destinationFiles.filter { it.name == name }.forEach {
                                         if (!it.delete() && it.exists()) cleanupComplete = false
                                     }
                                 }
                             }
                             "OUTPUT_COMPLETE" -> {
                                 if (item != null && index.none { it.id == item.id }) {
-                                    val blob = File(blobDir, item.encryptedFileName)
-                                    if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
+                                    StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)?.let { blob ->
+                                        if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
+                                    }
                                 }
                             }
                             "COMMITTED" -> {
                                 item?.let {
-                                    val blob = File(blobDir, it.encryptedFileName)
-                                    if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
+                                    StorageRepository.resolveSafeBlobFile(context, it.encryptedFileName)?.let { blob ->
+                                        if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
+                                    }
                                 }
                             }
                         }
                     }
-                    val knownTempNames = journal.entries.mapNotNull { it.temporaryName }.toSet()
-                    destination?.listFiles()?.filter {
-                        it.name?.startsWith(".svxfer_${journal.id}_") == true && it.name in knownTempNames
-                    }?.forEach { if (!it.delete() && it.exists()) cleanupComplete = false }
+                    destinationFiles.filter { it.name?.startsWith(".svxfer_${journal.id}_") == true }
+                        .forEach { if (!it.delete() && it.exists()) cleanupComplete = false }
                 }
             }
             if (cleanupComplete) file.delete()
         }
         // Only temporary files belonging to a transfer are eligible for cleanup.
         blobDir.listFiles()?.filter { it.name.startsWith("xfer_") && it.name.endsWith(".tmp") }
-            ?.forEach { it.delete() }
+            ?.forEach { candidate -> StorageRepository.resolveSafeBlobFile(context, candidate.name)?.delete() }
     }
 
     private fun deleteDocument(context: Context, uri: Uri): Boolean {
@@ -283,11 +298,6 @@ object VaultTransferManager {
         }
     }
 
-    private object FileOutputStreamSync {
-        fun sync(file: File) {
-            java.io.FileOutputStream(file, true).use { it.fd.sync() }
-        }
-    }
 }
 
 class VaultTransferService : Service() {
@@ -301,10 +311,15 @@ class VaultTransferService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var transferWakeLock: PowerManager.WakeLock? = null
     @Volatile private var activeTransferId: String? = null
+    @Volatile private var originalsRemaining: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (activeTransferId != null) {
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
         val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
         if (transferId.isNullOrBlank()) {
             stopSelf(startId)
@@ -349,7 +364,7 @@ class VaultTransferService : Service() {
             val powerManager = getSystemService(PowerManager::class.java)
             transferWakeLock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
-                "StealthVault:BackgroundTransfer"
+                "NotesApp:BackgroundTask"
             ).apply {
                 setReferenceCounted(false)
                 acquire(6L * 60L * 60L * 1000L)
@@ -370,6 +385,7 @@ class VaultTransferService : Service() {
                 val file = VaultTransferManager.journalFile(this@VaultTransferService, transferId)
                 val journal = VaultTransferManager.readJournal(file, key)
                 operation = journal.operation
+                originalsRemaining = 0
                 success = when (journal.operation) {
                     "IMPORT" -> runImport(journal, file, key)
                     "EXPORT" -> runExport(journal, file, key)
@@ -384,7 +400,7 @@ class VaultTransferService : Service() {
                     activeTransferId = null
                     SecurityCrypto.finishTransferKey(transferId)
                     releaseTransferWakeLock()
-                    sendTransferFinished(success, operation)
+                    sendTransferFinished(success, operation, if (operation == "IMPORT") originalsRemaining else null)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                 }
@@ -404,13 +420,22 @@ class VaultTransferService : Service() {
             ?: throw IllegalStateException("Vault index is unreadable")
         val type = VaultMediaType.valueOf(journal.mediaType ?: return false)
         var completed = 0
-        var allOriginalsDeleted = true
+        originalsRemaining = 0
         journal.entries.forEach entryLoop@ { entry ->
-            val uri = entry.sourceUri?.let(Uri::parse) ?: return@entryLoop
-            val prefix = entry.blobPrefix ?: return@entryLoop
+            val uri = entry.sourceUri?.let(Uri::parse) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
+            val prefix = entry.blobPrefix ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
             val item = SecurityCrypto.importAndMoveFileViaSAF(
                 this, uri, type, journal.subFolder ?: "General", prefix
-            ) ?: return@entryLoop
+            ) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@entryLoop
+            }
 
             // Merge into the latest index under StorageRepository's shared lock so
             // a concurrent app lifecycle transition cannot overwrite unrelated rows.
@@ -418,20 +443,23 @@ class VaultTransferService : Service() {
                 current.toMutableList().apply { add(item) }
             }
             if (!saved) {
-                File(StorageRepository.getVaultBlobDir(this), item.encryptedFileName).delete()
+                StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)?.delete()
+                updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
 
             entry.itemId = item.id
             entry.state = "INDEXED"
             VaultTransferManager.writeJournal(journalFile, journal, key)
-            val originalDeleted = SecurityCrypto.deleteOriginalDocument(this, uri)
-            if (!originalDeleted) allOriginalsDeleted = false
+            val originalExists = runCatching { DocumentFile.fromSingleUri(this, uri)?.exists() == true }.getOrDefault(false)
+            val originalDeleted = !originalExists || SecurityCrypto.deleteOriginalDocument(this, uri)
+            if (!originalDeleted) originalsRemaining++
             entry.state = if (originalDeleted) "ORIGINAL_DELETED" else "INDEXED_ORIGINAL_REMAINS"
             VaultTransferManager.writeJournal(journalFile, journal, key)
             completed++
+            updateProgressNotification(completed, journal.entries.size)
         }
-        return completed == journal.entries.size && allOriginalsDeleted
+        return completed == journal.entries.size
     }
 
     private fun runExport(
@@ -441,16 +469,17 @@ class VaultTransferService : Service() {
     ): Boolean {
         val destinationUri = journal.destinationTreeUri?.let(Uri::parse) ?: return false
         val destination = DocumentFile.fromTreeUri(this, destinationUri) ?: return false
-        StorageRepository.loadVaultFilesForTransfer(this, key)
+        var latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key)
             ?: throw IllegalStateException("Vault index is unreadable")
         var completed = 0
         journal.entries.forEachIndexed { index, entry ->
-            val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: return@forEachIndexed
-            val latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key)
-                ?: throw IllegalStateException("Vault index is unreadable")
+            val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
             if (latestIndex.none { it.id == item.id }) {
-                val orphanBlob = File(StorageRepository.getVaultBlobDir(this), item.encryptedFileName)
-                if (orphanBlob.exists() && !orphanBlob.delete() && orphanBlob.exists()) {
+                val orphanBlob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                if (orphanBlob != null && orphanBlob.exists() && !orphanBlob.delete() && orphanBlob.exists()) {
                     entry.state = "OUTPUT_COMPLETE"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                 } else {
@@ -458,12 +487,18 @@ class VaultTransferService : Service() {
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                     completed++
                 }
+                updateProgressNotification(completed, journal.entries.size)
                 return@forEachIndexed
             }
 
-            val temporaryName = entry.temporaryName ?: return@forEachIndexed
-            val created = destination.createFile(item.mimeType, temporaryName)
-                ?: return@forEachIndexed
+            val temporaryName = entry.temporaryName ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
+            val created = destination.createFile(item.mimeType, temporaryName) ?: run {
+                updateProgressNotification(completed, journal.entries.size)
+                return@forEachIndexed
+            }
             entry.targetUri = created.uri.toString()
             entry.state = "COPYING"
             VaultTransferManager.writeJournal(journalFile, journal, key)
@@ -472,8 +507,12 @@ class VaultTransferService : Service() {
                     ?: throw IllegalStateException("Unable to open destination")
                 val counted = TransferCountingOutputStream(output)
                 counted.use { SecurityCrypto.restoreFileToOutputStreamForTransfer(this, item, it, key) }
-                check(item.sizeBytes <= 0L || counted.bytesWritten == item.sizeBytes) {
-                    "Exported file size does not match the stored size"
+                val sourceFile = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                    ?: throw IllegalArgumentException("Unsafe vault blob filename")
+                if (item.isEncrypted == false) {
+                    check(counted.bytesWritten == sourceFile.length()) { "Exported file size does not match the plaintext blob" }
+                } else {
+                    check(counted.bytesWritten > 0L) { "Legacy encrypted export was empty" }
                 }
                 val renamed = try {
                     created.renameTo(item.originalName)
@@ -510,10 +549,12 @@ class VaultTransferService : Service() {
                         check(fallbackBytes == counted.bytesWritten) {
                             "Fallback export size does not match the completed temporary document"
                         }
-                        check(created.delete()) { "Unable to remove temporary destination document" }
                     } catch (fallbackError: Exception) {
                         fallback.delete()
                         throw fallbackError
+                    }
+                    if (!created.delete() && created.exists()) {
+                        CrashReportManager.recordEvent(this, "Vault transfer temporary document cleanup failed after verified fallback")
                     }
                 }
                 entry.state = "OUTPUT_COMPLETE"
@@ -525,8 +566,8 @@ class VaultTransferService : Service() {
                     current.filterNot { it.id == item.id }
                 }
                 if (indexSaved) {
-                    val blob = File(StorageRepository.getVaultBlobDir(this), item.encryptedFileName)
-                    if (blob.exists() && !blob.delete() && blob.exists()) {
+                    val blob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                    if (blob != null && blob.exists() && !blob.delete() && blob.exists()) {
                         entry.state = "OUTPUT_COMPLETE"
                         VaultTransferManager.writeJournal(journalFile, journal, key)
                     } else {
@@ -534,7 +575,9 @@ class VaultTransferService : Service() {
                         VaultTransferManager.writeJournal(journalFile, journal, key)
                         completed++
                     }
+                    latestIndex = latestIndex.filterNot { it.id == item.id }.toMutableList()
                 }
+                updateProgressNotification(completed, journal.entries.size)
             } catch (e: Exception) {
                 CrashReportManager.recordEvent(this, "Vault transfer export item failed", e)
                 if (entry.state == "COPYING") {
@@ -544,6 +587,7 @@ class VaultTransferService : Service() {
                     entry.state = "FAILED"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                 }
+                updateProgressNotification(completed, journal.entries.size)
             }
         }
         return completed == journal.entries.size
@@ -556,7 +600,7 @@ class VaultTransferService : Service() {
                 manager.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
-                        "Background activity",
+                        AppLanguage.text(this, "Background activity", "نشاط في الخلفية"),
                         NotificationManager.IMPORTANCE_LOW
                     ).apply {
                         setSound(null, null)
@@ -571,13 +615,28 @@ class VaultTransferService : Service() {
     }
 
 
-    private fun sendTransferFinished(success: Boolean, operation: String) {
-        sendBroadcast(
-            Intent(ACTION_FINISHED)
-                .setPackage(packageName)
-                .putExtra("success", success)
-                .putExtra("operation", operation)
-        )
+    private fun updateProgressNotification(completed: Int, total: Int) {
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setContentTitle(AppLanguage.text(this, "Background activity", "نشاط في الخلفية"))
+            .setContentText(AppLanguage.text(this, "Background task in progress", "جارٍ تنفيذ عملية في الخلفية"))
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setProgress(total, completed, false)
+            .build()
+        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+    }
+
+    private fun sendTransferFinished(success: Boolean, operation: String, remaining: Int? = null) {
+        val intent = Intent(ACTION_FINISHED)
+            .setPackage(packageName)
+            .putExtra("success", success)
+            .putExtra("operation", operation)
+        if (remaining != null) intent.putExtra("originalsRemaining", remaining)
+        sendBroadcast(intent)
     }
 
     private fun releaseTransferWakeLock() {
