@@ -120,6 +120,9 @@ fun NoteEditorScreen(
     var isItalicActive by remember(note.id) { mutableStateOf(false) }
     var isUnderlineActive by remember(note.id) { mutableStateOf(false) }
     var isBulletListActive by remember(note.id) { mutableStateOf(false) }
+    var isStrikeActive by remember(note.id) { mutableStateOf(false) }
+    var isNumberedListActive by remember(note.id) { mutableStateOf(false) }
+    var isChecklistActive by remember(note.id) { mutableStateOf(false) }
     var isSaving by remember(note.id) { mutableStateOf(false) }
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
 
@@ -492,14 +495,14 @@ fun NoteEditorScreen(
                         IconButton(
                             modifier = Modifier.size(38.dp).clip(CircleShape)
                                 .background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('undo'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("runEditorCommand('undo');", null) }
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = AppLanguage.text(context, "Undo", "تراجع"), tint = AmoledPalette.TextSecondary)
                         }
                         IconButton(
                             modifier = Modifier.size(38.dp).clip(CircleShape)
                                 .background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, CircleShape),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('redo'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("runEditorCommand('redo');", null) }
                         ) {
                             Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = AppLanguage.text(context, "Redo", "إعادة"), tint = AmoledPalette.TextSecondary)
                         }
@@ -588,10 +591,10 @@ fun NoteEditorScreen(
                                         .border(1.dp, AmoledPalette.Border, CircleShape)
                                         .clickable {
                                             if (showColorPickerForText) {
-                                                webViewRef?.evaluateJavascript("document.execCommand('foreColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
+                                                webViewRef?.evaluateJavascript("runEditorCommand('foreColor', '$hex');", null)
                                                 showColorPickerForText = false
                                             } else {
-                                                webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "document.execCommand('hiliteColor', false, '$hex'); notifyEditorChanged(); syncFormattingState();", null)
+                                                webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "runEditorCommand('hiliteColor', '$hex');", null)
                                                 showHighlightPicker = false
                                             }
                                         },
@@ -636,32 +639,32 @@ fun NoteEditorScreen(
                         }
                         TextButton(
                             enabled = fontSizeLevel < 7,
-                            onClick = { if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged(); syncFormattingState();", null) } }
+                            onClick = { if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }
                         ) {
                             Text("A+", color = if (fontSizeLevel >= 7) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                         val isMinFont = fontSizeLevel <= 1
                         TextButton(
                             enabled = !isMinFont,
-                            onClick = { if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("document.execCommand('fontSize', false, '$fontSizeLevel'); notifyEditorChanged();", null) } }
+                            onClick = { if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }
                         ) {
                             Text("A-", color = if (isMinFont) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                         TextButton(
                             modifier = Modifier.clip(AmoledPillShape).background(if (isBoldActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('bold'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("runEditorCommand('bold');", null) }
                         ) { Text("B", color = if (isBoldActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp) }
                         TextButton(
                             modifier = Modifier.clip(AmoledPillShape).background(if (isItalicActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('italic'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("runEditorCommand('italic');", null) }
                         ) { Text("I", color = if (isItalicActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp) }
                         TextButton(
                             modifier = Modifier.clip(AmoledPillShape).background(if (isUnderlineActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('underline'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("runEditorCommand('underline');", null) }
                         ) { Text("U", color = if (isUnderlineActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp) }
                         IconButton(
                             modifier = Modifier.clip(AmoledPillShape).background(if (isBulletListActive) AmoledPalette.AccentMuted else Color.Transparent),
-                            onClick = { webViewRef?.evaluateJavascript("document.execCommand('insertUnorderedList'); notifyEditorChanged(); syncFormattingState();", null) }
+                            onClick = { webViewRef?.evaluateJavascript("toggleListCommand('insertUnorderedList');", null) }
                         ) {
                             Icon(Icons.AutoMirrored.Filled.FormatListBulleted, contentDescription = AppLanguage.text(context, "Bulleted list", "قائمة نقطية"), tint = if (isBulletListActive) AmoledPalette.Accent else AmoledPalette.TextPrimary)
                         }
@@ -680,7 +683,7 @@ fun NoteEditorScreen(
                             onClick = {
                                 alignState = (alignState + 1) % 3
                                 val cmd = when (alignState) { 0 -> "justifyRight"; 1 -> "justifyCenter"; else -> "justifyLeft" }
-                                webViewRef?.evaluateJavascript("document.execCommand('$cmd'); notifyEditorChanged(); syncFormattingState();", null)
+                                webViewRef?.evaluateJavascript("runEditorCommand('$cmd');", null)
                             }
                         ) {
                             val icon = when (alignState) { 0 -> Icons.AutoMirrored.Filled.FormatAlignRight; 1 -> Icons.Default.FormatAlignCenter; else -> Icons.AutoMirrored.Filled.FormatAlignLeft }
@@ -750,12 +753,15 @@ fun NoteEditorScreen(
                             }
 
                             @JavascriptInterface
-                            fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, bulletList: Boolean, align: String, fontSize: Int) {
+                            fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, strikeThrough: Boolean, bulletList: Boolean, numberedList: Boolean, checklist: Boolean, align: String, fontSize: Int) {
                                 mainHandler.post {
                                     isBoldActive = bold
                                     isItalicActive = italic
                                     isUnderlineActive = underline
+                                    isStrikeActive = strikeThrough
                                     isBulletListActive = bulletList
+                                    isNumberedListActive = numberedList
+                                    isChecklistActive = checklist
                                     alignState = when (align) { "right" -> 0; "center" -> 1; else -> 2 }
                                     fontSizeLevel = fontSize.coerceIn(1, 7)
                                 }
@@ -796,6 +802,7 @@ fun NoteEditorScreen(
                                     outline: none;
                                 }
                                 ::selection { background: rgba(56, 189, 248, 0.28); }
+                                ul, ol { padding-inline-start: 22px; margin: 6px 0; }
                                 img {
                                     max-width: 100%;
                                     border-radius: 8px;
@@ -928,6 +935,29 @@ fun NoteEditorScreen(
                                 }
 
                                 let editorChangeTimer = null;
+                                let savedSelectionRange = null;
+                                let pendingFontSize = null;
+                                function saveCurrentSelection() {
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0) return;
+                                    const range = selection.getRangeAt(0);
+                                    if (editor.contains(range.commonAncestorContainer)) savedSelectionRange = range.cloneRange();
+                                }
+                                function ensureEditorFocus() {
+                                    editor.focus();
+                                    const selection = window.getSelection();
+                                    const inside = selection && selection.rangeCount > 0 && editor.contains(selection.getRangeAt(0).commonAncestorContainer);
+                                    if (inside) return;
+                                    if (savedSelectionRange && editor.contains(savedSelectionRange.commonAncestorContainer)) {
+                                        selection.removeAllRanges();
+                                        selection.addRange(savedSelectionRange.cloneRange());
+                                    } else {
+                                        const range = document.createRange();
+                                        range.selectNodeContents(editor);
+                                        range.collapse(false);
+                                        if (selection) { selection.removeAllRanges(); selection.addRange(range); }
+                                    }
+                                }
                                 function notifyEditorChanged(debounce) {
                                     if (debounce) {
                                         if (editorChangeTimer !== null) clearTimeout(editorChangeTimer);
@@ -938,27 +968,58 @@ fun NoteEditorScreen(
                                     AndroidBridge.onContentChanged(serializeEditorHtml(), editor.innerText || editor.textContent || "");
                                 }
                                 function flushEditorChanges() { notifyEditorChanged(false); }
-                                function syncFormattingState() {
-                                    const fontSize = parseInt(document.queryCommandValue('fontSize'), 10);
-                                    let align = 'left';
+                                function syncFormattingState(fromFontSizeAction) {
+                                    const parsed = parseInt(document.queryCommandValue('fontSize'), 10);
+                                    const sel = window.getSelection();
+                                    const isCollapsed = !sel || sel.rangeCount === 0 || sel.isCollapsed;
+                                    let reportedSize;
+                                    if (fromFontSizeAction && pendingFontSize !== null) reportedSize = pendingFontSize;
+                                    else if (isCollapsed && pendingFontSize !== null && Number.isNaN(parsed)) reportedSize = pendingFontSize;
+                                    else if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 7) { pendingFontSize = null; reportedSize = parsed; }
+                                    else reportedSize = pendingFontSize !== null ? pendingFontSize : 3;
+                                    const defaultAlign = (editor.getAttribute('dir') === 'rtl') ? 'right' : 'left';
+                                    let align = defaultAlign;
                                     if (document.queryCommandState('justifyCenter')) align = 'center';
                                     else if (document.queryCommandState('justifyRight')) align = 'right';
                                     else if (document.queryCommandState('justifyLeft')) align = 'left';
                                     AndroidBridge.onFormattingStateChanged(
                                         document.queryCommandState('bold'), document.queryCommandState('italic'),
-                                        document.queryCommandState('underline'), document.queryCommandState('insertUnorderedList'),
-                                        align, Number.isNaN(fontSize) ? 3 : fontSize
+                                        document.queryCommandState('underline'), document.queryCommandState('strikeThrough'),
+                                        document.queryCommandState('insertUnorderedList'), document.queryCommandState('insertOrderedList'),
+                                        !!getCurrentTodoLabel(), align, reportedSize
                                     );
                                 }
                                 let formattingSyncTimer = null;
                                 document.addEventListener('selectionchange', function() {
+                                    saveCurrentSelection();
                                     if (formattingSyncTimer !== null) clearTimeout(formattingSyncTimer);
                                     formattingSyncTimer = setTimeout(function() { formattingSyncTimer = null; syncFormattingState(); }, 80);
                                 });
+                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { editor.addEventListener(name, saveCurrentSelection); });
+                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { document.addEventListener(name, saveCurrentSelection); });
+                                window.addEventListener('blur', function() { saveCurrentSelection(); flushEditorChanges(); });
+                                document.addEventListener('visibilitychange', function() { if (document.hidden) flushEditorChanges(); });
 
                                 function setTextDirection(direction) {
-                                    editor.setAttribute("dir", direction);
+                                    document.documentElement.setAttribute('dir', direction);
+                                    editor.setAttribute('dir', direction);
                                     editor.style.direction = direction;
+                                    editor.style.textAlign = '';
+                                    ensureEditorFocus();
+                                    const selection = window.getSelection();
+                                    if (selection && selection.rangeCount > 0) {
+                                        let node = selection.anchorNode;
+                                        if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+                                        const block = node && node.closest ? node.closest('div, p, li, blockquote') : null;
+                                        if (block && editor.contains(block)) {
+                                            const currentAlign = (block.style.textAlign || '').toLowerCase();
+                                            if ((direction === 'rtl' && currentAlign === 'left') || (direction === 'ltr' && currentAlign === 'right')) block.style.textAlign = direction === 'rtl' ? 'right' : 'left';
+                                            else if (currentAlign) {
+                                                block.style.removeProperty('text-align');
+                                                if (!block.getAttribute('style') || !block.getAttribute('style').trim()) block.removeAttribute('style');
+                                            }
+                                        }
+                                    }
                                     notifyEditorChanged();
                                     syncFormattingState();
                                 }
@@ -974,6 +1035,29 @@ fun NoteEditorScreen(
                                     return label && editor.contains(label) ? label : null;
                                 }
 
+                                function runEditorCommand(cmd, value) {
+                                    ensureEditorFocus();
+                                    document.execCommand(cmd, false, value === undefined ? null : value);
+                                    saveCurrentSelection();
+                                    notifyEditorChanged();
+                                    syncFormattingState();
+                                }
+                                function applyFontSize(level) {
+                                    level = Math.max(1, Math.min(7, parseInt(level, 10) || 3));
+                                    ensureEditorFocus();
+                                    pendingFontSize = level;
+                                    document.execCommand('fontSize', false, String(level));
+                                    notifyEditorChanged();
+                                    syncFormattingState(true);
+                                }
+                                function toggleListCommand(listCmd) {
+                                    ensureEditorFocus();
+                                    const currentLabel = getCurrentTodoLabel();
+                                    if (currentLabel !== null) exitTodoAt(currentLabel.closest('.todo-item'));
+                                    document.execCommand(listCmd, false, null);
+                                    notifyEditorChanged();
+                                    syncFormattingState();
+                                }
                                 function focusEditable(element, atStart) {
                                     if (!element) return;
                                     editor.focus();
@@ -1038,11 +1122,21 @@ fun NoteEditorScreen(
                                 }
 
                                 function insertChecklistItem() {
+                                    ensureEditorFocus();
+                                    const selectionForList = window.getSelection();
+                                    if (selectionForList && selectionForList.rangeCount > 0) {
+                                        let listNode = selectionForList.getRangeAt(0).startContainer;
+                                        if (listNode && listNode.nodeType === Node.TEXT_NODE) listNode = listNode.parentElement;
+                                        const list = listNode && listNode.closest ? listNode.closest('ul, ol') : null;
+                                        if (list && editor.contains(list)) document.execCommand(list.tagName.toLowerCase() === 'ol' ? 'insertOrderedList' : 'insertUnorderedList', false, null);
+                                    }
                                     const currentLabel = getCurrentTodoLabel();
                                     const currentTask = currentLabel ? currentLabel.closest(".todo-item") : null;
 
                                     if (currentTask && (currentLabel.textContent || "").trim().length === 0) {
                                         exitTodoAt(currentTask);
+                                        syncFormattingState();
+                                        AndroidBridge.requestKeyboard();
                                         return;
                                     }
 
@@ -1067,6 +1161,8 @@ fun NoteEditorScreen(
 
                                     focusEditable(created.label, true);
                                     notifyEditorChanged();
+                                    syncFormattingState();
+                                    AndroidBridge.requestKeyboard();
                                 }
 
                                 function splitTodoAtCaret(label, currentTask) {
@@ -1112,7 +1208,10 @@ fun NoteEditorScreen(
                                 syncFormattingState();
 
                                 editor.addEventListener("input", function() {
+                                    pendingFontSize = null;
+                                    saveCurrentSelection();
                                     notifyEditorChanged(true);
+                                    syncFormattingState();
                                 });
 
                                 editor.addEventListener("change", function(event) {
@@ -1164,24 +1263,38 @@ fun NoteEditorScreen(
                                 });
 
                                 function clearHighlight() {
+                                    ensureEditorFocus();
                                     document.execCommand('hiliteColor', false, 'transparent');
                                     document.execCommand('backColor', false, 'transparent');
                                     const selection = window.getSelection();
-                                    if (!selection || selection.rangeCount === 0) return;
-                                    let node = selection.anchorNode;
-                                    if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
-                                    while (node && node !== editor) {
-                                        if (node.style && node.style.backgroundColor) {
-                                            node.style.removeProperty('background-color');
-                                            if (!node.getAttribute('style') || !node.getAttribute('style').trim()) node.removeAttribute('style');
-                                        }
-                                        node = node.parentElement;
+                                    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+                                    const range = selection.getRangeAt(0);
+                                    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_ELEMENT);
+                                    const affected = [];
+                                    let element;
+                                    while ((element = walker.nextNode())) {
+                                        if (!element.style || !element.style.backgroundColor) continue;
+                                        try { if (range.intersectsNode(element)) affected.push(element); } catch (_) {}
                                     }
+                                    affected.forEach(function(item) {
+                                        item.style.removeProperty('background-color');
+                                        if (!item.getAttribute('style') || !item.getAttribute('style').trim()) item.removeAttribute('style');
+                                    });
+                                }
+                                function clearFormatting() {
+                                    ensureEditorFocus();
+                                    document.execCommand('removeFormat', false, null);
+                                    clearHighlight();
+                                    pendingFontSize = 3;
+                                    document.execCommand('fontSize', false, '3');
+                                    notifyEditorChanged();
+                                    syncFormattingState(true);
                                 }
                                 function insertBase64Image(src) {
-                                    editor.focus();
+                                    ensureEditorFocus();
                                     const html = '<img src="' + src + '" /><br>';
                                     document.execCommand('insertHTML', false, html);
+                                    saveCurrentSelection();
                                     notifyEditorChanged();
                                 }
                             </script>
