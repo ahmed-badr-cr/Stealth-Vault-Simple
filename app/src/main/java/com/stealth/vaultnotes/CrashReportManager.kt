@@ -293,6 +293,7 @@ object CrashReportManager {
             prefs.getString(KEY_BREADCRUMBS, "").orEmpty()
                 .lineSequence()
                 .filter { it.isNotBlank() }
+                .toList()
                 .takeLast(MAX_BREADCRUMBS)
                 .forEach { breadcrumbs.addLast(singleLine(it)) }
         }
