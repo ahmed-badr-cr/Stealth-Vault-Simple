@@ -151,24 +151,26 @@ object VaultTransferManager {
                 output.flush()
                 output.fd.sync()
             }
-            Files.move(
-                temp.toPath(),
-                file.toPath(),
-                StandardCopyOption.ATOMIC_MOVE,
-                StandardCopyOption.REPLACE_EXISTING
-            )
-            backup.delete()
-        } catch (_: Exception) {
-            if (file.exists()) {
-                if (backup.exists()) backup.delete()
-                check(file.renameTo(backup)) { "Unable to preserve previous transfer journal" }
-            }
             try {
-                check(temp.renameTo(file)) { "Unable to finalize transfer journal" }
+                Files.move(
+                    temp.toPath(),
+                    file.toPath(),
+                    StandardCopyOption.ATOMIC_MOVE,
+                    StandardCopyOption.REPLACE_EXISTING
+                )
                 backup.delete()
-            } catch (e: Exception) {
-                if (backup.exists()) backup.renameTo(file)
-                throw e
+            } catch (_: Exception) {
+                if (file.exists()) {
+                    if (backup.exists()) backup.delete()
+                    check(file.renameTo(backup)) { "Unable to preserve previous transfer journal" }
+                }
+                try {
+                    check(temp.renameTo(file)) { "Unable to finalize transfer journal" }
+                    backup.delete()
+                } catch (e: Exception) {
+                    if (backup.exists()) backup.renameTo(file)
+                    throw e
+                }
             }
         } catch (e: Exception) {
             if (temp.exists()) temp.delete()
