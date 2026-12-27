@@ -28,7 +28,10 @@ import androidx.activity.result.contract.ActivityResultContract
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -110,6 +113,87 @@ class SafOpenMultipleDocumentsContract : ActivityResultContract<Array<String>, L
             }
         }
         return uris.toList()
+    }
+}
+
+
+@Composable
+private fun AmoledVaultDockTab(
+    modifier: Modifier,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    onClick: () -> Unit
+) {
+    val shape = RoundedCornerShape(21.dp)
+    val backgroundColor by animateColorAsState(
+        targetValue = if (selected) AmoledPalette.AccentMuted else Color.Transparent,
+        label = "vault dock tab background"
+    )
+    val borderColor by animateColorAsState(
+        targetValue = if (selected) AmoledPalette.Accent.copy(alpha = 0.35f) else Color.Transparent,
+        label = "vault dock tab border"
+    )
+    val contentColor by animateColorAsState(
+        targetValue = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary,
+        label = "vault dock tab content"
+    )
+
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(backgroundColor)
+            .then(Modifier.border(BorderStroke(1.dp, borderColor), shape))
+            .clickable(onClick = onClick)
+            .padding(vertical = 8.dp, horizontal = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Icon(icon, contentDescription = label, tint = contentColor, modifier = Modifier.size(20.dp))
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = label,
+            color = contentColor,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun AmoledVaultBottomDock(
+    currentTab: Int,
+    onSelectTab: (Int) -> Unit,
+    context: Context
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(AmoledPalette.Canvas)
+            .navigationBarsPadding()
+            .padding(horizontal = 14.dp, vertical = 8.dp)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(26.dp),
+            color = AmoledPalette.Card,
+            border = BorderStroke(1.dp, AmoledPalette.Border),
+            shadowElevation = 10.dp
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AmoledVaultDockTab(Modifier.weight(1f), currentTab == 0, Icons.Default.PhotoLibrary, AppLanguage.text(context, "Photos", "الصور")) { onSelectTab(0) }
+                AmoledVaultDockTab(Modifier.weight(1f), currentTab == 1, Icons.Default.VideoLibrary, AppLanguage.text(context, "Videos", "الفيديو")) { onSelectTab(1) }
+                AmoledVaultDockTab(Modifier.weight(1f), currentTab == 2, Icons.Default.FolderShared, AppLanguage.text(context, "Docs", "المستندات")) { onSelectTab(2) }
+                AmoledVaultDockTab(Modifier.weight(1f), currentTab == 3, Icons.Default.EnhancedEncryption, AppLanguage.text(context, "Notes", "الملاحظات")) { onSelectTab(3) }
+            }
+        }
     }
 }
 
@@ -605,17 +689,15 @@ fun SecretVaultScreen(
             )
         },
         bottomBar = {
-            NavigationBar(modifier = Modifier.navigationBarsPadding(), containerColor = AmoledPalette.Chrome) {
-                NavigationBarItem(selected = currentTab == 0, onClick = { currentTab = 0 }, icon = { Icon(Icons.Default.PhotoLibrary, null) }, label = { Text(AppLanguage.text(context, "Photos", "الصور")) })
-                NavigationBarItem(selected = currentTab == 1, onClick = { currentTab = 1 }, icon = { Icon(Icons.Default.VideoLibrary, null) }, label = { Text(AppLanguage.text(context, "Videos", "الفيديوهات")) })
-                NavigationBarItem(selected = currentTab == 2, onClick = { currentTab = 2 }, icon = { Icon(Icons.Default.FolderShared, null) }, label = { Text(AppLanguage.text(context, "Documents", "المستندات")) })
-                NavigationBarItem(selected = currentTab == 3, onClick = { currentTab = 3 }, icon = { Icon(Icons.Default.EnhancedEncryption, null) }, label = { Text(AppLanguage.text(context, "Hidden Notes", "الملاحظات المخفية")) })
-            }
+            AmoledVaultBottomDock(
+                currentTab = currentTab,
+                onSelectTab = { currentTab = it },
+                context = context
+            )
         },
         floatingActionButton = {
             if (currentTab in 0..3 && !(currentTab == 3 && showSecretTrash)) {
                 FloatingActionButton(
-                    modifier = Modifier.navigationBarsPadding(),
                     shape = RoundedCornerShape(18.dp),
                     containerColor = AmoledPalette.Accent,
                     contentColor = AmoledPalette.OnAccent,
@@ -758,7 +840,10 @@ fun SecretVaultScreen(
                             )
                         }
                     } else {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyColumn(
+                            contentPadding = PaddingValues(bottom = 88.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             items(displayedSecretNotes, key = { it.id }) { note ->
                                 Card(
                                     colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card),
@@ -845,7 +930,7 @@ fun SecretVaultScreen(
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(2),
                                 modifier = Modifier.fillMaxSize(),
-                                contentPadding = PaddingValues(4.dp),
+                                contentPadding = PaddingValues(start = 4.dp, top = 4.dp, end = 4.dp, bottom = 88.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
@@ -956,7 +1041,10 @@ fun SecretVaultScreen(
                                 }
                             }
                         } else {
-                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        LazyColumn(
+                            contentPadding = PaddingValues(bottom = 88.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
                             items(filteredFiles, key = { it.id }) { item ->
                                 val isSelected = item.id in selectedIds
                                 Card(
