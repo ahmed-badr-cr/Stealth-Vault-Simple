@@ -78,7 +78,7 @@ object VaultTransferManager {
             operation = "IMPORT",
             createdAt = System.currentTimeMillis(),
             mediaType = mediaType.name,
-            subFolder = subFolder,
+            subFolder = canonicalizeVaultSubFolder(subFolder),
             sourceUris = uris.map { it.toString() },
             entries = uris.mapIndexed { index, uri ->
                 VaultTransferEntry(
@@ -197,18 +197,23 @@ object VaultTransferManager {
         context.filesDir.listFiles()?.filter {
             it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc.bak")
         }?.forEach { backup ->
+            val journalId = backup.name.removePrefix(JOURNAL_PREFIX).removeSuffix(".enc.bak")
+            if (SecurityCrypto.transferKey(journalId) != null) return@forEach
             val target = File(context.filesDir, backup.name.removeSuffix(".bak"))
             if (!target.exists()) backup.renameTo(target) else backup.delete()
         }
         val journalFiles = context.filesDir.listFiles()?.filter {
             it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc")
         }.orEmpty()
-        if (journalFiles.isEmpty()) return
-        // A missing index is not proof that an export committed. Preserve every
-        // referenced blob and journal rather than risking deletion after index loss.
-        if (!File(context.filesDir, "vault_index.enc").exists() && journalFiles.isNotEmpty()) return
-        val index = StorageRepository.loadVaultFilesForTransfer(context, key)
-            ?: throw IllegalStateException("Vault index could not be read safely")
+        val indexFile = File(context.filesDir, "vault_index.enc")
+        val indexBak = File(context.filesDir, "vault_index.enc.bak")
+        val hasIndexOnDisk = indexFile.exists() || indexBak.exists()
+        val index = if (hasIndexOnDisk) {
+            StorageRepository.loadVaultFilesForTransfer(context, key)
+                ?: throw IllegalStateException("Vault index could not be read safely")
+        } else {
+            emptyList()
+        }
         val blobDir = StorageRepository.getVaultBlobDir(context)
         journalFiles.forEach { file ->
             val journal = try {
@@ -218,6 +223,7 @@ object VaultTransferManager {
                 return@forEach
             }
             if (SecurityCrypto.transferKey(journal.id) != null) return@forEach
+            if (!hasIndexOnDisk && journal.operation == "EXPORT") return@forEach
             var cleanupComplete = true
             when (journal.operation) {
                 "IMPORT" -> {
@@ -286,8 +292,10 @@ object VaultTransferManager {
             if (cleanupComplete) file.delete()
         }
         // Only temporary files belonging to a transfer are eligible for cleanup.
-        blobDir.listFiles()?.filter { it.name.startsWith("xfer_") && it.name.endsWith(".tmp") }
-            ?.forEach { candidate -> StorageRepository.resolveSafeBlobFile(context, candidate.name)?.delete() }
+        if (!SecurityCrypto.hasActiveTransfers()) {
+            blobDir.listFiles()?.filter { it.name.startsWith("xfer_") && it.name.endsWith(".tmp") }
+                ?.forEach { candidate -> StorageRepository.resolveSafeBlobFile(context, candidate.name)?.delete() }
+        }
     }
 
     private fun deleteDocument(context: Context, uri: Uri): Boolean {
@@ -310,73 +318,97 @@ class VaultTransferService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var transferWakeLock: PowerManager.WakeLock? = null
-    @Volatile private var activeTransferId: String? = null
+    private val activeTransferId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    @Volatile private var latestStartId: Int = 0
+    private val wakeLockLock = Any()
     @Volatile private var originalsRemaining: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (activeTransferId != null) {
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
+        latestStartId = startId
+        if (activeTransferId.get() != null) return START_NOT_STICKY
         val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
         if (transferId.isNullOrBlank()) {
+            runCatching {
+                createNotificationChannel()
+                val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.stat_sys_upload)
+                    .setContentTitle(AppLanguage.text(this, "Background activity", "نشاط في الخلفية"))
+                    .setContentText(AppLanguage.text(this, "Background task in progress", "جارٍ تنفيذ عملية في الخلفية"))
+                    .setCategory(NotificationCompat.CATEGORY_SERVICE)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
+                    .setOngoing(true)
+                    .setOnlyAlertOnce(true)
+                    .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+                    .setProgress(0, 0, true)
+                    .build()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+                } else {
+                    startForeground(NOTIFICATION_ID, notification)
+                }
+            }
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return START_NOT_STICKY
         }
+        val key = SecurityCrypto.transferKey(transferId)
+        if (key == null) {
+            SecurityCrypto.finishTransferKey(transferId)
+            sendTransferFinished(false, "TRANSFER")
+            stopSelf(startId)
+            return START_NOT_STICKY
+        }
+        if (!activeTransferId.compareAndSet(null, transferId)) return START_NOT_STICKY
         createNotificationChannel()
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
-            .setContentTitle(if (AppLanguage.getLanguage(this) == AppLanguage.ARABIC) "نشاط في الخلفية" else "Background activity")
-            .setContentText(if (AppLanguage.getLanguage(this) == AppLanguage.ARABIC) "جارٍ تنفيذ عملية في الخلفية" else "Background task in progress")
+            .setContentTitle(AppLanguage.text(this, "Background activity", "نشاط في الخلفية"))
+            .setContentText(AppLanguage.text(this, "Background task in progress", "جارٍ تنفيذ عملية في الخلفية"))
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
+            .setProgress(0, 0, true)
             .build()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-                )
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
             } else {
                 startForeground(NOTIFICATION_ID, notification)
             }
         } catch (_: Exception) {
-            SecurityCrypto.finishTransferKey(transferId)
-            sendTransferFinished(false, "TRANSFER")
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-
-        val key = SecurityCrypto.transferKey(transferId)
-        if (key == null) {
-            sendTransferFinished(false, "TRANSFER")
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
+            if (activeTransferId.compareAndSet(transferId, null)) {
+                SecurityCrypto.finishTransferKey(transferId)
+                releaseTransferWakeLock()
+                sendTransferFinished(false, "TRANSFER")
+            }
+            stopSelf(latestStartId)
             return START_NOT_STICKY
         }
         try {
-            val powerManager = getSystemService(PowerManager::class.java)
-            transferWakeLock = powerManager.newWakeLock(
-                PowerManager.PARTIAL_WAKE_LOCK,
-                "NotesApp:BackgroundTask"
-            ).apply {
-                setReferenceCounted(false)
-                acquire(6L * 60L * 60L * 1000L)
+            synchronized(wakeLockLock) {
+                val powerManager = getSystemService(PowerManager::class.java)
+                transferWakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "NotesApp:BackgroundTask"
+                ).apply {
+                    setReferenceCounted(false)
+                    acquire(6L * 60L * 60L * 1000L)
+                }
             }
         } catch (_: Exception) {
-            SecurityCrypto.finishTransferKey(transferId)
-            sendTransferFinished(false, "TRANSFER")
+            if (activeTransferId.compareAndSet(transferId, null)) {
+                SecurityCrypto.finishTransferKey(transferId)
+                releaseTransferWakeLock()
+                sendTransferFinished(false, "TRANSFER")
+            }
             stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
+            stopSelf(latestStartId)
             return START_NOT_STICKY
         }
-        activeTransferId = transferId
 
         serviceScope.launch {
             var success = false
@@ -396,14 +428,13 @@ class VaultTransferService : Service() {
                 CrashReportManager.recordEvent(this@VaultTransferService, "Vault background transfer failed", e)
                 success = false
             } finally {
-                if (activeTransferId == transferId) {
-                    activeTransferId = null
+                if (activeTransferId.compareAndSet(transferId, null)) {
                     SecurityCrypto.finishTransferKey(transferId)
                     releaseTransferWakeLock()
                     sendTransferFinished(success, operation, if (operation == "IMPORT") originalsRemaining else null)
                     stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf(startId)
                 }
+                stopSelf(latestStartId)
             }
         }
         return START_NOT_STICKY
@@ -596,8 +627,7 @@ class VaultTransferService : Service() {
     private fun createNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java)
-            if (manager.getNotificationChannel(CHANNEL_ID) == null) {
-                manager.createNotificationChannel(
+            manager.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
                         AppLanguage.text(this, "Background activity", "نشاط في الخلفية"),
@@ -610,7 +640,6 @@ class VaultTransferService : Service() {
                         lockscreenVisibility = Notification.VISIBILITY_SECRET
                     }
                 )
-            }
         }
     }
 
@@ -627,7 +656,7 @@ class VaultTransferService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setProgress(total, completed, false)
             .build()
-        getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification)
+        runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification) }
     }
 
     private fun sendTransferFinished(success: Boolean, operation: String, remaining: Int? = null) {
@@ -640,21 +669,22 @@ class VaultTransferService : Service() {
     }
 
     private fun releaseTransferWakeLock() {
-        try {
-            transferWakeLock?.let { if (it.isHeld) it.release() }
-        } catch (_: Exception) {
-        } finally {
-            transferWakeLock = null
+        synchronized(wakeLockLock) {
+            try {
+                transferWakeLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {
+            } finally {
+                transferWakeLock = null
+            }
         }
     }
 
     override fun onDestroy() {
-        activeTransferId?.let { transferId ->
-            activeTransferId = null
+        activeTransferId.getAndSet(null)?.let { transferId ->
             SecurityCrypto.finishTransferKey(transferId)
+            releaseTransferWakeLock()
             sendTransferFinished(false, "TRANSFER")
         }
-        releaseTransferWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }

@@ -25,6 +25,8 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import java.util.concurrent.ConcurrentHashMap
 
+internal class VaultSessionLockedException(message: String) : IllegalStateException(message)
+
 object SecurityCrypto {
     private const val PREFS_NAME = "stealth_vault_prefs"
     private const val KEY_PASS_HASH = "pass_hash"
@@ -55,7 +57,7 @@ object SecurityCrypto {
     internal fun captureTransferKey(transferId: String): SecretKey {
         require(transferId.isNotBlank())
         val key = synchronized(sessionLock) {
-            check(vaultSessionUnlocked) { "Vault session is locked" }
+            if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
             cachedAesKey ?: throw IllegalStateException("Vault key is not ready for transfer")
         }
         check(transferKeys.putIfAbsent(transferId, key) == null) {
@@ -77,7 +79,7 @@ object SecurityCrypto {
     }
 
     internal fun activeTransferKey(): SecretKey = synchronized(sessionLock) {
-        check(vaultSessionUnlocked) { "Vault session is locked" }
+        if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
         cachedAesKey ?: throw IllegalStateException("Vault key is not ready")
     }
 
@@ -101,6 +103,7 @@ object SecurityCrypto {
     fun setPasscode(context: Context, passcode: String) {
         require(passcode.isNotBlank())
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        check(!prefs.contains(KEY_PASS_HASH)) { "Passcode is already set; use changePasscode" }
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
         val hash = derivePasscode(passcode, salt, PBKDF2_ITERATIONS)
         val encoded = "pbkdf2\$" + PBKDF2_ITERATIONS + "\$" +
@@ -282,7 +285,7 @@ object SecurityCrypto {
     @Synchronized
     private fun ensureAesKey(context: Context): SecretKey {
         synchronized(sessionLock) {
-            check(vaultSessionUnlocked) { "Vault session is locked" }
+            if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
             cachedAesKey?.let { return it }
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -296,7 +299,7 @@ object SecurityCrypto {
                 )
             val unwrapped = unwrapDataKey(master, wrappedValue)
             synchronized(sessionLock) {
-                check(vaultSessionUnlocked) { "Vault session was locked during key access" }
+                if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session was locked during key access")
                 cachedAesKey = unwrapped
             }
             return unwrapped
@@ -324,7 +327,7 @@ object SecurityCrypto {
             }
             val secretKey = SecretKeySpec(raw, "AES")
             synchronized(sessionLock) {
-                check(vaultSessionUnlocked) { "Vault session was locked during key creation" }
+                if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session was locked during key creation")
                 cachedAesKey = secretKey
             }
             return secretKey
@@ -426,8 +429,10 @@ object SecurityCrypto {
                 try {
                     java.nio.file.Files.move(temp.toPath(), target.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE)
                 } catch (_: Exception) {
-                    FileInputStream(temp).use { copyStreamToFile(it, target) }
-                    check(temp.delete() || !temp.exists()) { "Unable to clean temporary vault import file" }
+                    if (!temp.renameTo(target)) {
+                        FileInputStream(temp).use { copyStreamToFile(it, target) }
+                        check(temp.delete() || !temp.exists()) { "Unable to clean temporary vault import file" }
+                    }
                 }
                 val finalSize = streamedSize
                 VaultFileItem(
@@ -436,7 +441,7 @@ object SecurityCrypto {
                     mimeType = mime,
                     mediaType = mediaType,
                     sizeBytes = finalSize.coerceAtLeast(0L),
-                    subFolder = subFolder.ifBlank { "General" },
+                    subFolder = canonicalizeVaultSubFolder(subFolder),
                     originalParentTreeUri = uri.toString(),
                     isEncrypted = false
                 )
@@ -464,7 +469,7 @@ object SecurityCrypto {
 
     fun decryptFileToOutputStream(context: Context, item: VaultFileItem, output: java.io.OutputStream) {
         val sessionToken = synchronized(sessionLock) {
-            check(vaultSessionUnlocked) { "Vault session is locked" }
+            if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
             sessionGeneration
         }
         val encryptedFile = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)
@@ -479,12 +484,12 @@ object SecurityCrypto {
                     if (count < 0) break
                     if (count == 0) continue
                     synchronized(sessionLock) {
-                        check(vaultSessionUnlocked && sessionGeneration == sessionToken) { "Vault session ended during restore" }
+                        if (!vaultSessionUnlocked || sessionGeneration != sessionToken) throw VaultSessionLockedException("Vault session ended during restore")
                     }
                     output.write(buffer, 0, count)
                 }
                 synchronized(sessionLock) {
-                    check(vaultSessionUnlocked && sessionGeneration == sessionToken) { "Vault session ended during restore" }
+                    if (!vaultSessionUnlocked || sessionGeneration != sessionToken) throw VaultSessionLockedException("Vault session ended during restore")
                 }
                 output.flush()
             }
@@ -511,14 +516,14 @@ object SecurityCrypto {
                 val plainChunk = cipher.update(buffer, 0, count)
                 if (plainChunk != null && plainChunk.isNotEmpty()) {
                     synchronized(sessionLock) {
-                        check(vaultSessionUnlocked && sessionGeneration == sessionToken) { "Vault session ended during restore" }
+                        if (!vaultSessionUnlocked || sessionGeneration != sessionToken) throw VaultSessionLockedException("Vault session ended during restore")
                     }
                     output.write(plainChunk)
                 }
             }
             val finalChunk = cipher.doFinal()
             synchronized(sessionLock) {
-                check(vaultSessionUnlocked && sessionGeneration == sessionToken) { "Vault session ended during restore" }
+                if (!vaultSessionUnlocked || sessionGeneration != sessionToken) throw VaultSessionLockedException("Vault session ended during restore")
             }
             if (finalChunk.isNotEmpty()) output.write(finalChunk)
             output.flush()
@@ -574,7 +579,7 @@ object SecurityCrypto {
     fun decryptFileToTempCache(context: Context, item: VaultFileItem): File? {
         return try {
             val sessionToken = synchronized(sessionLock) {
-                check(vaultSessionUnlocked) { "Vault session is locked" }
+                if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
                 sessionGeneration
             }
             val source = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)
@@ -614,7 +619,7 @@ object SecurityCrypto {
                     }
                 }
                 synchronized(sessionLock) {
-                    check(vaultSessionUnlocked && sessionGeneration == sessionToken) { "Vault session ended during preview decryption" }
+                    if (!vaultSessionUnlocked || sessionGeneration != sessionToken) throw VaultSessionLockedException("Vault session ended during preview decryption")
                 }
                 if (!tempDest.renameTo(destination)) {
                     FileInputStream(tempDest).use { copyStreamToFile(it, destination) }
@@ -626,6 +631,8 @@ object SecurityCrypto {
                 throw e
             }
             destination
+        } catch (_: VaultSessionLockedException) {
+            null
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "Vault preview decryption failed", e)
             null
@@ -634,7 +641,7 @@ object SecurityCrypto {
 
     fun deletePreviewIfTemporary(context: Context, file: File?) {
         if (file == null) return
-        val previewDir = File(context.cacheDir, "unlocked_preview").canonicalFile
+        val previewDir = runCatching { File(context.cacheDir, "unlocked_preview").canonicalFile }.getOrNull() ?: return
         val candidate = runCatching { file.canonicalFile }.getOrNull() ?: return
         if (candidate.parentFile == previewDir) candidate.delete()
     }
@@ -643,12 +650,24 @@ object SecurityCrypto {
         val dir = File(context.cacheDir, "unlocked_preview")
         if (!dir.exists()) return null
         val tombstone = File(context.cacheDir, "unlocked_preview_del_${UUID.randomUUID()}")
-        return if (dir.renameTo(tombstone)) tombstone else null
+        return if (dir.renameTo(tombstone)) tombstone else dir
     }
 
-    private fun deletePreviewTombstoneAsync(directory: File?) {
-        if (directory == null) return
-        Thread({ runCatching { directory.deleteRecursively() } }, "vault-preview-cleanup").apply {
+    private fun deletePreviewTombstoneAsync(context: Context, directory: File?) {
+        Thread({
+            runCatching {
+                if (directory != null && directory.exists()) {
+                    if (directory.name == "unlocked_preview") {
+                        directory.listFiles()?.forEach { it.deleteRecursively() }
+                    } else {
+                        directory.deleteRecursively()
+                    }
+                }
+                context.cacheDir.listFiles()
+                    ?.filter { it.name.startsWith("unlocked_preview_del_") }
+                    ?.forEach { it.deleteRecursively() }
+            }
+        }, "vault-preview-cleanup").apply {
             isDaemon = true
             start()
         }
@@ -659,7 +678,7 @@ object SecurityCrypto {
             sessionGeneration++
             tombstonePreviewDirectoryLocked(context)
         }
-        deletePreviewTombstoneAsync(tombstone)
+        deletePreviewTombstoneAsync(context, tombstone)
     }
 
     fun lockVaultSession(context: Context) {
@@ -670,7 +689,7 @@ object SecurityCrypto {
             cachedAesKey = null
             tombstonePreviewDirectoryLocked(context)
         }
-        deletePreviewTombstoneAsync(tombstone)
+        deletePreviewTombstoneAsync(context, tombstone)
         runCatching { onSessionLockedCallback?.invoke() }
     }
 }

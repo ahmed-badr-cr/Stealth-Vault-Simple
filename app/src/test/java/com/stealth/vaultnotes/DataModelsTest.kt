@@ -201,4 +201,174 @@ class DataModelsTest {
             assertTrue(StorageRepository.sanitizeNote(raw).updatedAt > 0L)
         }
     }
+
+
+    @Test
+    fun canonicalizeVaultSubFolder_normalizesGeneralAliasesAndTrimsNames() {
+        listOf(null, "", "   ", "العام", "general", "GENERAL", " General ").forEach { raw ->
+            assertEquals("General", canonicalizeVaultSubFolder(raw))
+        }
+        assertEquals("Trips", canonicalizeVaultSubFolder("  Trips  "))
+    }
+
+    @Test
+    fun sanitizeNote_normalizesTrashedAtAccordingToTrashState() {
+        assertNull(StorageRepository.sanitizeNote(NoteItem(isTrashed = false, trashedAt = 123L)).trashedAt)
+        assertEquals(123L, StorageRepository.sanitizeNote(NoteItem(isTrashed = true, trashedAt = 123L)).trashedAt)
+        listOf(0L, -1L).forEach { value ->
+            assertNull(StorageRepository.sanitizeNote(NoteItem(isTrashed = true, trashedAt = value)).trashedAt)
+        }
+    }
+
+    @Test
+    fun sanitizeVaultFileItem_normalizesTrashedAtAccordingToTrashState() {
+        fun item(isTrashed: Boolean, trashedAt: Long?) = VaultFileItem(
+            originalName = "photo.jpg",
+            encryptedFileName = "photo.enc",
+            mimeType = "image/jpeg",
+            mediaType = VaultMediaType.PHOTO,
+            sizeBytes = 10L,
+            isTrashed = isTrashed,
+            trashedAt = trashedAt
+        )
+        assertNull(StorageRepository.sanitizeVaultFileItem(item(false, 123L))!!.trashedAt)
+        assertEquals(123L, StorageRepository.sanitizeVaultFileItem(item(true, 123L))!!.trashedAt)
+        listOf(0L, -1L).forEach { value ->
+            assertNull(StorageRepository.sanitizeVaultFileItem(item(true, value))!!.trashedAt)
+        }
+    }
+
+    @Test
+    fun gsonRoundTrip_preservesNoteItemLegacyAndCurrentFields() {
+        val original = NoteItem(
+            id = "note-1",
+            title = "Legacy reminder",
+            htmlContent = "<p>Body</p>",
+            plainTextPreview = "Body",
+            drawingPathsJson = """[{"points":[1,2]}]""",
+            isPinned = true,
+            isTrashed = true,
+            trashedAt = 123456L,
+            reminderTime = 987654L,
+            updatedAt = 456789L,
+            isSecret = true,
+            textDirection = "ltr"
+        )
+        val restored = Gson().fromJson(Gson().toJson(original), NoteItem::class.java)
+        assertEquals(original, restored)
+        assertEquals(original.reminderTime, restored.reminderTime)
+        assertEquals(original.drawingPathsJson, restored.drawingPathsJson)
+    }
+
+    @Test
+    fun gsonRoundTrip_preservesAllVaultFileItemFields() {
+        val original = VaultFileItem(
+            id = "vault-file-1",
+            originalName = "clip.mp4",
+            encryptedFileName = "blob-1.enc",
+            mimeType = "video/mp4",
+            mediaType = VaultMediaType.VIDEO,
+            sizeBytes = 98765L,
+            addedAt = 123456L,
+            subFolder = "Trips",
+            isAlbumCover = true,
+            originalParentTreeUri = "content://provider/tree/abc",
+            isEncrypted = false,
+            isTrashed = true,
+            trashedAt = 654321L
+        )
+        val restored = Gson().fromJson(Gson().toJson(original), VaultFileItem::class.java)
+        assertEquals(original, restored)
+        assertEquals(VaultMediaType.VIDEO, restored.mediaType)
+        assertEquals(false, restored.isEncrypted)
+    }
+
+    @Test
+    fun gsonRoundTrip_preservesImportAndExportTransferJournalsAndEntries() {
+        val gson = Gson()
+        val importJournal = VaultTransferJournal(
+            id = "import-1",
+            operation = "IMPORT",
+            createdAt = 111L,
+            mediaType = VaultMediaType.PHOTO.name,
+            subFolder = "Trips",
+            sourceUris = listOf("content://provider/import"),
+            entries = mutableListOf(
+                VaultTransferEntry(
+                    sourceUri = "content://provider/import",
+                    blobPrefix = "xfer_import_",
+                    state = "COMMITTED"
+                )
+            )
+        )
+        val exportJournal = VaultTransferJournal(
+            id = "export-1",
+            operation = "EXPORT",
+            createdAt = 222L,
+            selectedItems = listOf(
+                VaultFileItem(
+                    originalName = "doc.pdf",
+                    encryptedFileName = "doc.enc",
+                    mimeType = "application/pdf",
+                    mediaType = VaultMediaType.DOCUMENT,
+                    sizeBytes = 2048L,
+                    isEncrypted = true
+                )
+            ),
+            destinationTreeUri = "content://provider/export",
+            entries = mutableListOf(
+                VaultTransferEntry(
+                    itemId = "file-1",
+                    targetUri = "content://provider/export/doc.pdf",
+                    temporaryName = ".svxfer_export.part",
+                    state = "PENDING"
+                )
+            )
+        )
+
+        val restoredImport = gson.fromJson(gson.toJson(importJournal), VaultTransferJournal::class.java)
+        val restoredExport = gson.fromJson(gson.toJson(exportJournal), VaultTransferJournal::class.java)
+        assertEquals(importJournal, restoredImport)
+        assertEquals(exportJournal, restoredExport)
+        assertEquals("IMPORT", restoredImport.operation)
+        assertEquals("EXPORT", restoredExport.operation)
+        assertEquals("COMMITTED", restoredImport.entries.single().state)
+        assertEquals(".svxfer_export.part", restoredExport.entries.single().temporaryName)
+    }
+
+    @Test
+    fun redactDiagnosticText_masksPrivateUrisAndExternalStoragePaths() {
+        val input = "cache=/app/cache/item files=/app/files/db " +
+            "content=content://provider/private/item " +
+            "file=file:///private/document.pdf " +
+            "data=/data/data/com.example/private.db " +
+            "user=/data/user/0/com.example/private.db " +
+            "storage=/storage/emulated/0/DCIM/photo.jpg " +
+            "sdcard=/sdcard/Download/file.pdf " +
+            "mnt=/mnt/media_rw/card/file.bin " +
+            "ordinary=IllegalStateException: ordinary failure"
+        val redacted = redactDiagnosticText(input, "/app/cache", "/app/files")
+
+        listOf(
+            "[app-cache]",
+            "[app-private]",
+            "[content-uri]",
+            "[file-uri]",
+            "[app-storage]",
+            "[external-storage]",
+            "IllegalStateException: ordinary failure"
+        ).forEach { expected -> assertTrue("Missing $expected in $redacted", redacted.contains(expected)) }
+        listOf(
+            "/app/cache/item",
+            "/app/files/db",
+            "content://provider/private/item",
+            "file:///private/document.pdf",
+            "/data/data/com.example/private.db",
+            "/data/user/0/com.example/private.db",
+            "/storage/emulated/0/DCIM/photo.jpg",
+            "/sdcard/Download/file.pdf",
+            "/mnt/media_rw/card/file.bin"
+        ).forEach { sensitive -> assertFalse("Leaked $sensitive", redacted.contains(sensitive)) }
+    }
+
 }

@@ -60,11 +60,13 @@ object AppLanguage {
 
     fun setLanguage(context: Context, language: String) {
         val normalized = normalizeLanguageCode(language)
-        cachedLanguage = normalized
-        context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
-            .edit()
-            .putString(LANGUAGE_KEY, normalized)
-            .apply()
+        synchronized(this) {
+            cachedLanguage = normalized
+            context.getSharedPreferences(PREFERENCES_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(LANGUAGE_KEY, normalized)
+                .apply()
+        }
     }
 
     fun updateLauncherAlias(context: Context, language: String) {

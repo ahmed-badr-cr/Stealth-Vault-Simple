@@ -15,6 +15,17 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.system.exitProcess
 
+internal fun redactDiagnosticText(value: String, cachePath: String? = null, filesPath: String? = null): String {
+    var redacted = value
+    if (!cachePath.isNullOrBlank()) redacted = redacted.replace(cachePath, "[app-cache]")
+    if (!filesPath.isNullOrBlank()) redacted = redacted.replace(filesPath, "[app-private]")
+    return redacted
+        .replace(Regex("""content://\S+"""), "[content-uri]")
+        .replace(Regex("""file://\S+"""), "[file-uri]")
+        .replace(Regex("""/data/(?:data|user/\d+)/\S+"""), "[app-storage]")
+        .replace(Regex("""/(?:storage|sdcard|mnt)/\S+"""), "[external-storage]")
+}
+
 /**
  * Local-only crash diagnostics.
  *
@@ -35,7 +46,9 @@ object CrashReportManager {
     private var breadcrumbsSeeded = false
 
     private val contentUriRegex = Regex("""content://\S+""")
+    private val fileUriRegex = Regex("""file://\S+""")
     private val appStorageRegex = Regex("""/data/(?:data|user/\d+)/\S+""")
+    private val externalStorageRegex = Regex("""/(?:storage|sdcard|mnt)/\S+""")
 
     @Volatile
     private var previousHandler: Thread.UncaughtExceptionHandler? = null
@@ -70,15 +83,15 @@ object CrashReportManager {
         try {
             breadcrumbs.clear()
             breadcrumbsSeeded = true
+            appendBreadcrumbLocked(timestamp() + " | Application process started")
             prefs.edit()
                 .putBoolean(KEY_VIEWER_ACTIVE, false)
                 .putString(KEY_VIEWER_STATE, "")
-                .putString(KEY_BREADCRUMBS, "")
+                .putString(KEY_BREADCRUMBS, breadcrumbs.joinToString("\n"))
                 .apply()
         } finally {
             stateLock.unlock()
         }
-        recordEvent(context, "Application process started")
     }
 
     fun recordEvent(context: Context, event: String, error: Throwable? = null) {
@@ -122,23 +135,39 @@ object CrashReportManager {
         val prefs = preferences(context)
         stateLock.lock()
         try {
+            seedBreadcrumbsLocked(prefs)
+            appendBreadcrumbLocked("${timestamp()} | Viewer page selected: ${singleLine(state)}")
             prefs.edit()
                 .putBoolean(KEY_VIEWER_ACTIVE, true)
                 .putString(KEY_VIEWER_STATE, state)
+                .putString(KEY_BREADCRUMBS, breadcrumbs.joinToString("\n"))
                 .apply()
-            seedBreadcrumbsLocked(prefs)
-            appendBreadcrumbLocked("${timestamp()} | Viewer page selected: ${singleLine(state)}")
-            prefs.edit().putString(KEY_BREADCRUMBS, breadcrumbs.joinToString("\n")).apply()
         } finally {
             stateLock.unlock()
         }
     }
 
     fun clearViewerState(context: Context, persistSynchronously: Boolean = false) {
-        val editor = preferences(context).edit()
-            .putBoolean(KEY_VIEWER_ACTIVE, false)
-            .putString(KEY_VIEWER_STATE, "")
-        if (persistSynchronously) editor.commit() else editor.apply()
+        val locked = if (persistSynchronously) {
+            try {
+                stateLock.tryLock(150, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+        } else {
+            stateLock.lock()
+            true
+        }
+        if (!locked) return
+        try {
+            val editor = preferences(context).edit()
+                .putBoolean(KEY_VIEWER_ACTIVE, false)
+                .putString(KEY_VIEWER_STATE, "")
+            if (persistSynchronously) editor.commit() else editor.apply()
+        } finally {
+            stateLock.unlock()
+        }
     }
 
     fun markAppBackgrounded(context: Context) {
@@ -182,16 +211,26 @@ object CrashReportManager {
     }
 
     fun getLatestReportText(context: Context): String {
-        val latest = latestReportFile(context) ?: return ""
-        return try {
-            latest.readText(Charsets.UTF_8)
-        } catch (_: Exception) {
-            ""
+        fileLock.lock()
+        try {
+            val latest = latestReportFile(context) ?: return ""
+            return try {
+                latest.readText(Charsets.UTF_8)
+            } catch (_: Exception) {
+                ""
+            }
+        } finally {
+            fileLock.unlock()
         }
     }
 
     fun getLatestReportFileName(context: Context): String {
-        return latestReportFile(context)?.name ?: "notes-diagnostic-report.txt"
+        fileLock.lock()
+        try {
+            return latestReportFile(context)?.name ?: "notes-diagnostic-report.txt"
+        } finally {
+            fileLock.unlock()
+        }
     }
 
     fun getStorageLocationDescription(): String =
@@ -200,7 +239,8 @@ object CrashReportManager {
     private fun latestReportFile(context: Context): File? {
         return reportDirectory(context).listFiles()
             ?.filter { it.isFile && it.name.endsWith(".txt") }
-            ?.maxByOrNull { it.lastModified() }
+            ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
+            ?.firstOrNull()
     }
 
     private fun writeUncaughtExceptionReport(
@@ -279,7 +319,7 @@ object CrashReportManager {
 
             directory.listFiles()
                 ?.filter { it.isFile && it.name.endsWith(".txt") }
-                ?.sortedByDescending { it.lastModified() }
+                ?.sortedWith(compareByDescending<File> { it.lastModified() }.thenByDescending { it.name })
                 ?.drop(10)
                 ?.forEach { it.delete() }
         } finally {
@@ -344,11 +384,23 @@ object CrashReportManager {
     private fun fileTimestamp(): String =
         SimpleDateFormat("yyyyMMdd-HHmmss-SSS", Locale.US).format(Date())
 
-    private fun redact(context: Context, value: String): String {
-        return value
-            .replace(context.cacheDir.absolutePath, "[app-cache]")
-            .replace(context.filesDir.absolutePath, "[app-private]")
-            .replace(contentUriRegex, "[content-uri]")
-            .replace(appStorageRegex, "[app-storage]")
+    private fun redact(context: Context, value: String): String =
+        redactDiagnosticText(value, context.cacheDir.absolutePath, context.filesDir.absolutePath)
+
+    fun clearReports(context: Context): Boolean {
+        fileLock.lock()
+        try {
+            val directory = reportDirectory(context)
+            if (directory.exists()) {
+                directory.listFiles()
+                    ?.filter { it.isFile && it.name.endsWith(".txt") }
+                    ?.forEach { it.delete() }
+            }
+            preferences(context).edit().putBoolean(KEY_PENDING_NOTICE, false).apply()
+            return !directory.exists() || directory.listFiles()
+                ?.none { it.isFile && it.name.endsWith(".txt") } == true
+        } finally {
+            fileLock.unlock()
+        }
     }
 }
