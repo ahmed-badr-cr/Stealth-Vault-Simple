@@ -89,6 +89,12 @@ import java.util.concurrent.ConcurrentHashMap
 // لضمان صلاحية قراءة وحذف الملف الأصلي من المعرض دون استخدام Photo Picker نهائياً
 
 
+private fun displayFolderName(context: Context, folder: String): String =
+    if (folder == "General") AppLanguage.text(context, "General", "عام") else folder
+
+private fun isReservedGeneralFolderName(name: String): Boolean =
+    name.equals("General", ignoreCase = true) || name == "العام" || name == "عام"
+
 class SafOpenMultipleDocumentsContract : ActivityResultContract<Array<String>, List<Uri>>() {
     override fun createIntent(context: Context, input: Array<String>): Intent {
         return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -228,15 +234,15 @@ fun SecretVaultScreen(
     var isBusy by remember { mutableStateOf(false) }
     var busyMessage by remember { mutableStateOf("") }
 
-    var savedSubFolders by remember(currentTab) {
-        mutableStateOf(mutableListOf("General"))
-    }
+    var savedSubFolders by remember { mutableStateOf(mutableListOf("General")) }
 
     val selectedIds = remember { mutableStateListOf<String>() }
     var activeViewerIndex by remember { mutableStateOf<Int?>(null) }
     var activePdfItem by remember { mutableStateOf<VaultFileItem?>(null) }
     var editingSecretNote by remember { mutableStateOf<NoteItem?>(null) }
     var pendingRestoreItems by remember { mutableStateOf<List<VaultFileItem>>(emptyList()) }
+    var pendingPermanentDeleteFiles by remember { mutableStateOf<List<VaultFileItem>>(emptyList()) }
+    var pendingPermanentDeleteSecretNote by remember { mutableStateOf<NoteItem?>(null) }
 
     DisposableEffect(context) {
         val receiver = object : BroadcastReceiver() {
@@ -277,26 +283,28 @@ fun SecretVaultScreen(
     }
     LaunchedEffect(Unit) {
         SecurityCrypto.onSessionLockedCallback = { VaultThumbnailCache.clear() }
-    }
-
-    LaunchedEffect(currentTab) {
-        val folderType = when (currentTab) {
-            0 -> VaultMediaType.PHOTO
-            1 -> VaultMediaType.VIDEO
-            else -> VaultMediaType.DOCUMENT
-        }
         val loaded = withContext(Dispatchers.IO) {
-            Triple(
-                StorageRepository.loadVaultFiles(context),
-                StorageRepository.loadSecretNotes(context),
-                StorageRepository.loadVaultFolders(context, folderType)
-            )
+            StorageRepository.loadVaultFiles(context) to StorageRepository.loadSecretNotes(context)
         }
         vaultFiles = loaded.first
         secretNotes = loaded.second
-        savedSubFolders = loaded.third
-        currentSubFolder = savedSubFolders.firstOrNull() ?: "General"
+        savedSubFolders = withContext(Dispatchers.IO) {
+            StorageRepository.loadVaultFolders(context, VaultMediaType.PHOTO)
+        }
+        currentSubFolder = "General"
+    }
+
+    LaunchedEffect(currentTab) {
         selectedIds.clear()
+        if (currentTab in 0..2) {
+            val folderType = when (currentTab) {
+                0 -> VaultMediaType.PHOTO
+                1 -> VaultMediaType.VIDEO
+                else -> VaultMediaType.DOCUMENT
+            }
+            savedSubFolders = withContext(Dispatchers.IO) { StorageRepository.loadVaultFolders(context, folderType) }
+            currentSubFolder = "General"
+        }
     }
 
     BackHandler(enabled = activeViewerIndex == null && activePdfItem == null && editingSecretNote == null && !isBusy) {
@@ -304,7 +312,7 @@ fun SecretVaultScreen(
             selectedIds.isNotEmpty() -> selectedIds.clear()
             currentTab == 4 -> currentTab = 0
             currentTab == 3 && showSecretTrash -> showSecretTrash = false
-            currentTab in 0..2 && currentSubFolder != (savedSubFolders.firstOrNull() ?: "General") -> currentSubFolder = savedSubFolders.firstOrNull() ?: "General"
+            currentTab in 0..2 && currentSubFolder != "General" -> currentSubFolder = "General"
             searchQuery.isNotEmpty() -> searchQuery = ""
             else -> {
                 VaultThumbnailCache.clear()
@@ -565,13 +573,14 @@ fun SecretVaultScreen(
                         }
                         if (currentTab == 4) {
                             IconButton(onClick = {
-                                val updated = vaultFiles.map {
-                                    if (it.id in selectedIds) it.copy(isTrashed = false, trashedAt = null) else it
-                                }.toMutableList()
-                                if (StorageRepository.saveVaultFiles(context, updated)) {
-                                    vaultFiles = updated
-                                    selectedIds.clear()
-                                    Toast.makeText(context, AppLanguage.text(context, "Restored to vault ✅", "تمت الاستعادة إلى الخزنة ✅"), Toast.LENGTH_SHORT).show()
+                                val updated = vaultFiles.map { if (it.id in selectedIds) it.copy(isTrashed = false, trashedAt = null) else it }.toMutableList()
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                    if (saved) {
+                                        vaultFiles = updated
+                                        selectedIds.clear()
+                                        Toast.makeText(context, AppLanguage.text(context, "Restored to vault ✅", "تمت الاستعادة إلى الخزنة ✅"), Toast.LENGTH_SHORT).show()
+                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not restore files to vault.", "تعذّرت استعادة الملفات إلى الخزنة."), Toast.LENGTH_LONG).show()
                                 }
                             }) {
                                 Icon(Icons.Default.Restore, contentDescription = AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent)
@@ -589,29 +598,15 @@ fun SecretVaultScreen(
                             Icon(Icons.Default.Unarchive, contentDescription = AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent)
                         }
                         IconButton(onClick = {
-                            val selectedItems = vaultFiles.filter { it.id in selectedIds }
-                            val updated = if (currentTab == 4) vaultFiles.filterNot { it.id in selectedIds }
-                            else vaultFiles.map {
-                                if (it.id in selectedIds) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis()) else it
-                            }
-                            if (StorageRepository.saveVaultFiles(context, updated)) {
-                                if (currentTab == 4) {
-                                    scope.launch {
-                                        val cleanupFailures = withContext(Dispatchers.IO) {
-                                            selectedItems.count { item ->
-                                                !deleteSafeVaultBlob(context, item.encryptedFileName)
-                                            }
-                                        }
-                                        if (cleanupFailures > 0) {
-                                            CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $cleanupFailures item(s)")
-                                            Toast.makeText(context, AppLanguage.text(context, "$cleanupFailures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $cleanupFailures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
-                                        }
-                                    }
-                                }
-                                vaultFiles = updated.toMutableList()
-                                selectedIds.clear()
+                            if (currentTab == 4) {
+                                pendingPermanentDeleteFiles = vaultFiles.filter { it.id in selectedIds }
                             } else {
-                                Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
+                                val updated = vaultFiles.map { if (it.id in selectedIds) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis()) else it }.toMutableList()
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                    if (saved) { vaultFiles = updated; selectedIds.clear() }
+                                    else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
+                                }
                             }
                         }) {
                             Icon(
@@ -774,7 +769,7 @@ fun SecretVaultScreen(
                                         currentSubFolder = folder
                                         selectedIds.clear()
                                     },
-                                    label = { Text(if (folder == "General") AppLanguage.text(context, "General", "عام") else folder) },
+                                    label = { Text(displayFolderName(context, folder)) },
                                     leadingIcon = {
                                         if (coverItem != null) {
                                             VaultFolderCoverIcon(item = coverItem)
@@ -783,34 +778,35 @@ fun SecretVaultScreen(
                                         }
                                     }
                                 )
-                                if (isSelected) {
-                                    IconButton(
-                                        modifier = Modifier.size(36.dp),
-                                        onClick = {
-                                            folderBeingRenamed = folder
-                                            showRenameFolderDialog = true
-                                        }
-                                    ) {
+                                if (isSelected && folder != "General") {
+                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
+                                        folderBeingRenamed = folder
+                                        showRenameFolderDialog = true
+                                    }) {
                                         Icon(Icons.Default.Edit, contentDescription = AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), tint = AmoledPalette.Accent, modifier = Modifier.size(18.dp))
                                     }
-                                    if (folder != (savedSubFolders.firstOrNull() ?: "General")) {
-                                        IconButton(
-                                            modifier = Modifier.size(36.dp),
-                                            onClick = {
-                                                val hasFiles = vaultFiles.any { it.mediaType == currentMediaType && it.subFolder == folder }
-                                                if (hasFiles) {
-                                                    Toast.makeText(context, AppLanguage.text(context, "Move or delete files in '$folder' first.", "انقل الملفات الموجودة في '$folder' أو احذفها أولًا."), Toast.LENGTH_SHORT).show()
-                                                } else {
-                                                    val updatedFolders = savedSubFolders.filterNot { it.equals(folder, ignoreCase = true) }
-                                                    if (StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders)) {
-                                                        savedSubFolders = updatedFolders.toMutableList()
-                                                        currentSubFolder = savedSubFolders.firstOrNull() ?: "General"
-                                                    }
-                                                }
+                                    IconButton(modifier = Modifier.size(36.dp), onClick = {
+                                        val hasActiveFiles = vaultFiles.any { !it.isTrashed && it.mediaType == currentMediaType && it.subFolder == folder }
+                                        if (hasActiveFiles) {
+                                            Toast.makeText(context, AppLanguage.text(context, "Move or delete active files in '${displayFolderName(context, folder)}' first.", "انقل الملفات النشطة في '${displayFolderName(context, folder)}' أو احذفها أولًا."), Toast.LENGTH_SHORT).show()
+                                        } else scope.launch {
+                                            val updatedFiles = vaultFiles.map {
+                                                if (it.isTrashed && it.mediaType == currentMediaType && it.subFolder == folder) it.copy(subFolder = "General") else it
+                                            }.toMutableList()
+                                            if (updatedFiles != vaultFiles && !withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updatedFiles) }) {
+                                                Toast.makeText(context, AppLanguage.text(context, "Could not update files before deleting the folder.", "تعذّر تحديث الملفات قبل حذف المجلد."), Toast.LENGTH_LONG).show()
+                                                return@launch
                                             }
-                                        ) {
-                                            Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Delete folder", "حذف المجلد"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
+                                            val updatedFolders = savedSubFolders.filterNot { it.equals(folder, ignoreCase = true) }
+                                            val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders) }
+                                            if (saved) {
+                                                if (updatedFiles != vaultFiles) vaultFiles = updatedFiles
+                                                savedSubFolders = updatedFolders.toMutableList()
+                                                currentSubFolder = "General"
+                                            } else Toast.makeText(context, AppLanguage.text(context, "Could not delete folder.", "تعذّر حذف المجلد."), Toast.LENGTH_LONG).show()
                                         }
+                                    }) {
+                                        Icon(Icons.Default.Close, contentDescription = AppLanguage.text(context, "Delete folder", "حذف المجلد"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
                                     }
                                 }
                             }
@@ -867,10 +863,10 @@ fun SecretVaultScreen(
                                                             else it.copy(isTrashed = true, trashedAt = System.currentTimeMillis())
                                                         } else it
                                                     }.toMutableList()
-                                                    if (StorageRepository.saveSecretNotes(context, updated)) {
-                                                        secretNotes = updated
-                                                    } else {
-                                                        Toast.makeText(context, AppLanguage.text(context, "Could not update hidden notes.", "تعذّر تحديث الملاحظات المخفية."), Toast.LENGTH_LONG).show()
+                                                    scope.launch {
+                                                        val saved = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated) }
+                                                        if (saved) secretNotes = updated
+                                                        else Toast.makeText(context, AppLanguage.text(context, "Could not update hidden notes.", "تعذّر تحديث الملاحظات المخفية."), Toast.LENGTH_LONG).show()
                                                     }
                                                 }
                                             )
@@ -908,12 +904,7 @@ fun SecretVaultScreen(
                                         }
                                         if (showSecretTrash) {
                                             IconButton(onClick = {
-                                                val updated = secretNotes.filterNot { it.id == note.id }.toMutableList()
-                                                if (StorageRepository.saveSecretNotes(context, updated)) {
-                                                    secretNotes = updated
-                                                } else {
-                                                    Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
-                                                }
+                                                pendingPermanentDeleteSecretNote = note
                                             }) {
                                                 Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger)
                                             }
@@ -928,7 +919,7 @@ fun SecretVaultScreen(
                     if (filteredFiles.isEmpty()) {
                         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                             Text(
-                                if (currentTab == 4) AppLanguage.text(context, "Vault trash is empty", "سلة محذوفات الخزنة فارغة") else AppLanguage.text(context, "No encrypted files in '$currentSubFolder' yet.", "لا توجد ملفات مشفّرة في '$currentSubFolder' بعد."),
+                                if (currentTab == 4) AppLanguage.text(context, "Vault trash is empty", "سلة محذوفات الخزنة فارغة") else AppLanguage.text(context, "No encrypted files in '${displayFolderName(context, currentSubFolder)}' yet.", "لا توجد ملفات مشفّرة في '${displayFolderName(context, currentSubFolder)}' بعد."),
                                 color = AmoledPalette.TextSecondary
                             )
                         }
@@ -994,8 +985,11 @@ fun SecretVaultScreen(
                                                                 if (it.mediaType == item.mediaType && it.subFolder == item.subFolder && !it.isTrashed)
                                                                     it.copy(isAlbumCover = (it.id == item.id)) else it
                                                             }.toMutableList()
-                                                            if (StorageRepository.saveVaultFiles(context, updated)) vaultFiles = updated
-                                                            else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
+                                                            scope.launch {
+                                                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                                                if (saved) vaultFiles = updated
+                                                                else Toast.makeText(context, AppLanguage.text(context, "Could not update vault.", "تعذّر تحديث الخزنة."), Toast.LENGTH_LONG).show()
+                                                            }
                                                         }, modifier = Modifier.size(30.dp)) {
                                                             Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"),
                                                                 tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary,
@@ -1007,26 +1001,17 @@ fun SecretVaultScreen(
                                                             val updated = vaultFiles.map {
                                                                 if (it.id == item.id) it.copy(isTrashed = false, trashedAt = null) else it
                                                             }.toMutableList()
-                                                            if (StorageRepository.saveVaultFiles(context, updated)) vaultFiles = updated
-                                                            else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
+                                                            scope.launch {
+                                                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                                                if (saved) vaultFiles = updated
+                                                                else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
+                                                            }
                                                         }, modifier = Modifier.size(30.dp)) {
                                                             Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent,
                                                                 modifier = Modifier.size(18.dp))
                                                         }
                                                         IconButton(onClick = {
-                                                            val updated = vaultFiles.filterNot { it.id == item.id }
-                                                            if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                                vaultFiles = updated.toMutableList()
-                                                                scope.launch {
-                                                                    val cleanupFailed = withContext(Dispatchers.IO) {
-                                                                        !deleteSafeVaultBlob(context, item.encryptedFileName)
-                                                                    }
-                                                                    if (cleanupFailed) {
-                                                                        CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
-                                                                        Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
-                                                                    }
-                                                                }
-                                                            } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show()
+                                                            pendingPermanentDeleteFiles = listOf(item)
                                                         }, modifier = Modifier.size(30.dp)) {
                                                             Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger,
                                                                 modifier = Modifier.size(18.dp))
@@ -1101,10 +1086,13 @@ fun SecretVaultScreen(
                                                         if (it.mediaType == item.mediaType && it.subFolder == item.subFolder && !it.isTrashed)
                                                             it.copy(isAlbumCover = (it.id == item.id)) else it
                                                     }.toMutableList()
-                                                    if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                        vaultFiles = updated
-                                                        Toast.makeText(context, AppLanguage.text(context, "Album cover set 🖼️", "تم تعيين غلاف الألبوم 🖼️"), Toast.LENGTH_SHORT).show()
-                                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not update album cover.", "تعذّر تحديث غلاف الألبوم."), Toast.LENGTH_LONG).show()
+                                                    scope.launch {
+                                                        val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                                        if (saved) {
+                                                            vaultFiles = updated
+                                                            Toast.makeText(context, AppLanguage.text(context, "Album cover set 🖼️", "تم تعيين غلاف الألبوم 🖼️"), Toast.LENGTH_SHORT).show()
+                                                        } else Toast.makeText(context, AppLanguage.text(context, "Could not update album cover.", "تعذّر تحديث غلاف الألبوم."), Toast.LENGTH_LONG).show()
+                                                    }
                                                 }) {
                                                     Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextSecondary)
                                                 }
@@ -1114,25 +1102,14 @@ fun SecretVaultScreen(
                                                     val updated = vaultFiles.map {
                                                         if (it.id == item.id) it.copy(isTrashed = false, trashedAt = null) else it
                                                     }.toMutableList()
-                                                    if (StorageRepository.saveVaultFiles(context, updated)) vaultFiles = updated
-                                                    else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
+                                                    scope.launch {
+                                                        val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                                        if (saved) vaultFiles = updated
+                                                        else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
+                                                    }
                                                 }) { Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent) }
                                                 IconButton(onClick = {
-                                                    val updated = vaultFiles.filterNot { it.id == item.id }
-                                                    if (StorageRepository.saveVaultFiles(context, updated)) {
-                                                        vaultFiles = updated.toMutableList()
-                                                        scope.launch {
-                                                            val cleanupFailed = withContext(Dispatchers.IO) {
-                                                                !deleteSafeVaultBlob(context, item.encryptedFileName)
-                                                            }
-                                                            if (cleanupFailed) {
-                                                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
-                                                                Toast.makeText(context, AppLanguage.text(context, "File removed from the vault index, but its stored copy could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذف نسخته المخزنة فعليًا."), Toast.LENGTH_LONG).show()
-                                                            } else {
-                                                                Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
-                                                            }
-                                                        }
-                                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show()
+                                                    pendingPermanentDeleteFiles = listOf(item)
                                                 }) { Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger) }
                                             } else {
                                                 // زر إلغاء الإخفاء واسترجاع الملف للهاتف
@@ -1174,6 +1151,67 @@ fun SecretVaultScreen(
         }
     }
 
+    if (pendingPermanentDeleteFiles.isNotEmpty()) {
+        val files = pendingPermanentDeleteFiles
+        AlertDialog(
+            onDismissRequest = { pendingPermanentDeleteFiles = emptyList() },
+            shape = AmoledDialogShape,
+            containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
+            title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
+            text = { Text(if (files.size == 1) AppLanguage.text(context, "Permanently delete '${files.first().originalName}'? This cannot be undone.", "هل تريد حذف '${files.first().originalName}' نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.") else AppLanguage.text(context, "Permanently delete ${files.size} file(s)? This cannot be undone.", "هل تريد حذف ${files.size} ملفًا نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."), color = AmoledPalette.TextSecondary) },
+            confirmButton = {
+                Button(onClick = {
+                    val targets = pendingPermanentDeleteFiles
+                    pendingPermanentDeleteFiles = emptyList()
+                    scope.launch {
+                        val targetIds = targets.map { it.id }.toSet()
+                        val updated = vaultFiles.filterNot { it.id in targetIds }
+                        val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                        if (saved) {
+                            vaultFiles = updated.toMutableList()
+                            selectedIds.removeAll(targetIds)
+                            val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName) } }
+                            if (failures > 0) {
+                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
+                                Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
+                            } else Toast.makeText(context, AppLanguage.text(context, "File(s) permanently deleted.", "تم حذف الملفات نهائيًا."), Toast.LENGTH_SHORT).show()
+                        } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file(s).", "تعذّر حذف الملفات."), Toast.LENGTH_LONG).show()
+                    }
+                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
+                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingPermanentDeleteFiles = emptyList() }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+        )
+    }
+
+    if (pendingPermanentDeleteSecretNote != null) {
+        AlertDialog(
+            onDismissRequest = { pendingPermanentDeleteSecretNote = null },
+            shape = AmoledDialogShape,
+            containerColor = AmoledPalette.Card,
+            tonalElevation = 0.dp,
+            title = { Text(AppLanguage.text(context, "Delete private note permanently?", "حذف الملاحظة الخاصة نهائيًا؟"), color = AmoledPalette.TextPrimary) },
+            text = { Text(AppLanguage.text(context, "This private note will be permanently deleted and cannot be recovered.", "سيتم حذف هذه الملاحظة الخاصة نهائيًا ولن يمكن استعادتها."), color = AmoledPalette.TextSecondary) },
+            confirmButton = {
+                Button(onClick = {
+                    val target = pendingPermanentDeleteSecretNote!!
+                    pendingPermanentDeleteSecretNote = null
+                    scope.launch {
+                        val updated = secretNotes.filterNot { it.id == target.id }.toMutableList()
+                        val saved = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated) }
+                        if (saved) { secretNotes = updated; Toast.makeText(context, AppLanguage.text(context, "Private note permanently deleted.", "تم حذف الملاحظة الخاصة نهائيًا."), Toast.LENGTH_SHORT).show() }
+                        else Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
+                    }
+                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
+                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+                }
+            },
+            dismissButton = { TextButton(onClick = { pendingPermanentDeleteSecretNote = null }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+        )
+    }
+
     if (showRenameFolderDialog) {
         var renamedFolder by remember(folderBeingRenamed) { mutableStateOf(folderBeingRenamed) }
         AlertDialog(
@@ -1191,37 +1229,34 @@ fun SecretVaultScreen(
             confirmButton = {
                 Button(onClick = {
                     val newName = renamedFolder.trim()
-                    if (newName.isBlank() || newName.length > 40 || newName.any { it == '/' || it == '\\' }) {
+                    if (folderBeingRenamed == "General") {
+                        Toast.makeText(context, AppLanguage.text(context, "The General folder cannot be renamed.", "لا يمكن إعادة تسمية المجلد العام."), Toast.LENGTH_SHORT).show()
+                    } else if (isReservedGeneralFolderName(newName)) {
+                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
+                    } else if (newName.isBlank() || newName.length > 40 || newName.any { it == '/' || it == '\\' }) {
                         Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
                     } else if (newName.equals(folderBeingRenamed, ignoreCase = true)) {
                         showRenameFolderDialog = false
                     } else if (subFolders.any { it.equals(newName, ignoreCase = true) }) {
                         Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
                     } else {
-                        val updatedFiles = vaultFiles.map { file ->
-                            if (file.mediaType == currentMediaType && file.subFolder == folderBeingRenamed) file.copy(subFolder = newName) else file
-                        }.toMutableList()
+                        val updatedFiles = vaultFiles.map { if (it.mediaType == currentMediaType && it.subFolder == folderBeingRenamed) it.copy(subFolder = newName) else it }.toMutableList()
                         val updatedFolders = savedSubFolders.map { if (it == folderBeingRenamed) newName else it }
-                        val foldersSaved = StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders)
-                        if (foldersSaved) {
-                            if (StorageRepository.saveVaultFiles(context, updatedFiles)) {
-                                vaultFiles = updatedFiles
-                                savedSubFolders = updatedFolders.toMutableList()
-                                if (currentSubFolder == folderBeingRenamed) currentSubFolder = newName
-                                Toast.makeText(context, AppLanguage.text(context, "Folder renamed.", "تمت إعادة تسمية المجلد."), Toast.LENGTH_SHORT).show()
-                                showRenameFolderDialog = false
-                            } else {
-                                // Keep the original folder available if the file index could not be updated.
-                                val rollbackOk = StorageRepository.saveVaultFolders(context, currentMediaType, savedSubFolders)
-                                Toast.makeText(
-                                    context,
-                                    if (rollbackOk) AppLanguage.text(context, "Could not rename folder. Files were kept unchanged.", "تعذّرت إعادة تسمية المجلد. لم يتم تغيير الملفات.")
-                                    else AppLanguage.text(context, "Folder list could not be fully rolled back. Your files remain in their original folder.", "تعذّر التراجع عن قائمة المجلدات بالكامل. ما زالت ملفاتك في مجلدها الأصلي."),
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        } else {
-                            Toast.makeText(context, AppLanguage.text(context, "Could not rename folder safely.", "تعذّرت إعادة تسمية المجلد بأمان."), Toast.LENGTH_LONG).show()
+                        scope.launch {
+                            val foldersSaved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders) }
+                            if (foldersSaved) {
+                                val filesSaved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updatedFiles) }
+                                if (filesSaved) {
+                                    vaultFiles = updatedFiles
+                                    savedSubFolders = updatedFolders.toMutableList()
+                                    if (currentSubFolder == folderBeingRenamed) currentSubFolder = newName
+                                    Toast.makeText(context, AppLanguage.text(context, "Folder renamed.", "تمت إعادة تسمية المجلد."), Toast.LENGTH_SHORT).show()
+                                    showRenameFolderDialog = false
+                                } else {
+                                    val rollbackOk = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, currentMediaType, savedSubFolders) }
+                                    Toast.makeText(context, if (rollbackOk) AppLanguage.text(context, "Could not rename folder. Files were kept unchanged.", "تعذّرت إعادة تسمية المجلد. لم يتم تغيير الملفات.") else AppLanguage.text(context, "Folder list could not be fully rolled back. Your files remain in their original folder.", "تعذّر التراجع عن قائمة المجلدات بالكامل. ما زالت ملفاتك في مجلدها الأصلي."), Toast.LENGTH_LONG).show()
+                                }
+                            } else Toast.makeText(context, AppLanguage.text(context, "Could not rename folder safely.", "تعذّرت إعادة تسمية المجلد بأمان."), Toast.LENGTH_LONG).show()
                         }
                     }
                 }) { Text(AppLanguage.text(context, "Rename", "إعادة تسمية")) }
@@ -1249,22 +1284,20 @@ fun SecretVaultScreen(
             confirmButton = {
                 Button(onClick = {
                     val name = folderName.trim()
-                    if (name.isNotBlank() && name.length <= 40 && name.none { it == '/' || it == '\\' }) {
-                        val duplicate = subFolders.any { it.equals(name, ignoreCase = true) }
-                        if (duplicate) {
+                    if (isReservedGeneralFolderName(name)) {
+                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
+                    } else if (name.isNotBlank() && name.length <= 40 && name.none { it == '/' || it == '\\' }) {
+                        if (subFolders.any { it.equals(name, ignoreCase = true) }) {
                             Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
                         } else {
                             val updatedFolders = (savedSubFolders + name).distinct()
-                            if (StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders)) {
-                                savedSubFolders = updatedFolders.toMutableList()
-                                currentSubFolder = name
-                            } else {
-                                Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, currentMediaType, updatedFolders) }
+                                if (saved) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }
+                                else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
                             }
                         }
-                    } else {
-                        Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
-                    }
+                    } else Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
                     showNewFolderDialog = false
                 }) { Text(AppLanguage.text(context, "Create", "إنشاء")) }
             },
@@ -1288,18 +1321,21 @@ fun SecretVaultScreen(
                                 val updated = vaultFiles.map {
                                     if (it.id in selectedIds) it.copy(subFolder = targetFolder, isAlbumCover = false) else it
                                 }.toMutableList()
-                                if (StorageRepository.saveVaultFiles(context, updated)) {
-                                    vaultFiles = updated
-                                    selectedIds.clear()
-                                    currentSubFolder = targetFolder
-                                    Toast.makeText(context, AppLanguage.text(context, "Moved to '$targetFolder'", "تم النقل إلى '$targetFolder'"), Toast.LENGTH_SHORT).show()
+                                scope.launch {
+                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                    if (saved) {
+                                        vaultFiles = updated
+                                        selectedIds.clear()
+                                        currentSubFolder = targetFolder
+                                        Toast.makeText(context, AppLanguage.text(context, "Moved to '${displayFolderName(context, targetFolder)}'", "تم النقل إلى '${displayFolderName(context, targetFolder)}'"), Toast.LENGTH_SHORT).show()
+                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not move files to folder.", "تعذّر نقل الملفات إلى المجلد."), Toast.LENGTH_LONG).show()
                                 }
                                 showMoveFolderDialog = false
                             }
                         ) {
                             Icon(Icons.Default.Folder, contentDescription = null, tint = AmoledPalette.Accent)
                             Spacer(Modifier.width(8.dp))
-                            Text(targetFolder, color = AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
+                            Text(displayFolderName(context, targetFolder), color = AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -1322,32 +1358,25 @@ fun SecretVaultScreen(
                     onClick = {
                         if (currentTab == 3 && showSecretTrash) {
                             val updated = secretNotes.filterNot { it.isTrashed }.toMutableList()
-                            if (StorageRepository.saveSecretNotes(context, updated)) {
-                                secretNotes = updated
-                                Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show()
-                            } else {
-                                Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated) }
+                                if (saved) { secretNotes = updated; Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show() }
+                                else Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
                             }
                         } else if (currentTab == 4) {
                             val trashedFiles = vaultFiles.filter { it.isTrashed }
                             val updated = vaultFiles.filterNot { it.isTrashed }.toMutableList()
-                            if (StorageRepository.saveVaultFiles(context, updated)) {
-                                vaultFiles = updated
-                                scope.launch {
-                                    val cleanupFailures = withContext(Dispatchers.IO) {
-                                        trashedFiles.count { item ->
-                                            !deleteSafeVaultBlob(context, item.encryptedFileName)
-                                        }
-                                    }
-                                    if (cleanupFailures == 0) {
-                                        Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
-                                    } else {
+                            scope.launch {
+                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
+                                if (saved) {
+                                    vaultFiles = updated
+                                    val cleanupFailures = withContext(Dispatchers.IO) { trashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName) } }
+                                    if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
+                                    else {
                                         CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
                                         Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
                                     }
-                                }
-                            } else {
-                                Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
+                                } else Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
                             }
                         }
                         showEmptyTrashDialog = false
