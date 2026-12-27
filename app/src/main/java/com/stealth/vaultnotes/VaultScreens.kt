@@ -65,6 +65,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.geometry.Offset
@@ -1166,7 +1168,7 @@ Box {
                                         Box(Modifier.fillMaxSize()) {
                                             when (item.mediaType) {
                                                 VaultMediaType.PHOTO -> VaultPhotoThumbnail(item = item, modifier = Modifier.fillMaxSize())
-                                                VaultMediaType.VIDEO -> VaultVideoThumbnail(item = item, modifier = Modifier.fillMaxSize(), durationAtTop = true, hideDurationBadge = isSelected)
+                                                VaultMediaType.VIDEO -> VaultVideoThumbnail(item = item, modifier = Modifier.fillMaxSize(), durationAtTop = true, hideDurationBadge = isSelected, clipShape = RectangleShape, showBorder = false)
                                                 VaultMediaType.DOCUMENT -> VaultDocumentThumbnail(item = item, modifier = Modifier.fillMaxSize())
                                             }
                                             if (isSelected) {
@@ -1340,12 +1342,12 @@ Box {
 
             if (isBusy) {
                 Box(
-                    modifier = Modifier.fillMaxSize().background(Color(0xAA000000)).clickable(
+                    modifier = Modifier.fillMaxSize().background(AmoledPalette.Canvas.copy(alpha = 0.75f)).clickable(
                         interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}
                     ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Card(colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card)) {
+                    Card(shape = AmoledCardShape, border = BorderStroke(1.dp, AmoledPalette.Border), colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card)) {
                         Row(
                             modifier = Modifier.padding(20.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -1854,7 +1856,9 @@ private fun VaultVideoThumbnail(
     item: VaultFileItem,
     modifier: Modifier = Modifier.size(104.dp),
     durationAtTop: Boolean = false,
-    hideDurationBadge: Boolean = false
+    hideDurationBadge: Boolean = false,
+    clipShape: Shape = RoundedCornerShape(12.dp),
+    showBorder: Boolean = true
 ) {
     val context = LocalContext.current
     val preview by produceState<Pair<Bitmap?, Long?>>(initialValue = null to null, key1 = item.id) {
@@ -1862,23 +1866,39 @@ private fun VaultVideoThumbnail(
     }
     val bitmap = preview.first
     val duration = preview.second
-    Box(modifier.clip(RoundedCornerShape(10.dp)).background(AmoledPalette.CardElevated)) {
+    Box(
+        modifier.clip(clipShape)
+            .background(AmoledPalette.CardElevated)
+            .then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier)
+    ) {
         if (bitmap != null) {
             Image(bitmap.asImageBitmap(), contentDescription = item.originalName,
                 contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
-        Icon(Icons.Default.PlayCircleFilled, AppLanguage.text(context, "Play video", "تشغيل الفيديو"), tint = AmoledPalette.TextPrimary,
-            modifier = Modifier.align(Alignment.Center).size(32.dp))
+        Box(
+            modifier = Modifier.align(Alignment.Center).size(38.dp).clip(CircleShape)
+                .background(AmoledPalette.Canvas.copy(alpha = 0.72f))
+                .border(1.dp, AmoledPalette.Border, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.PlayArrow,
+                contentDescription = AppLanguage.text(context, "Play video", "تشغيل الفيديو"),
+                tint = AmoledPalette.TextPrimary,
+                modifier = Modifier.size(22.dp))
+        }
         if (!hideDurationBadge && duration != null && duration > 0L) {
             val totalSeconds = duration / 1000L
             val hours = totalSeconds / 3600L
             val minutes = (totalSeconds % 3600L) / 60L
             val seconds = totalSeconds % 60L
-            val durationText = if (hours > 0L) "%d:%02d:%02d".format(hours, minutes, seconds)
-                else "%02d:%02d".format(minutes, seconds)
-            Text(durationText, color = AmoledPalette.TextPrimary, fontSize = 11.sp, fontWeight = FontWeight.Bold,
-                modifier = Modifier.align(if (durationAtTop) Alignment.TopStart else Alignment.BottomEnd).padding(4.dp).clip(RoundedCornerShape(4.dp))
-                    .background(AmoledPalette.Canvas.copy(alpha = 0.8f)).padding(horizontal = 5.dp, vertical = 2.dp))
+            val durationText = if (hours > 0L) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+                else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+            Text(durationText, color = AmoledPalette.TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(if (durationAtTop) Alignment.TopStart else Alignment.BottomEnd)
+                    .padding(6.dp).clip(RoundedCornerShape(50))
+                    .background(AmoledPalette.Canvas.copy(alpha = 0.78f))
+                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(50))
+                    .padding(horizontal = 7.dp, vertical = 2.dp))
         }
     }
 }
