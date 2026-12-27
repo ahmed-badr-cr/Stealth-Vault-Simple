@@ -83,6 +83,7 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 
 // عقد مخصص يعتمد حصرياً على Storage Access Framework (Intent.ACTION_OPEN_DOCUMENT)
 // لضمان صلاحية قراءة وحذف الملف الأصلي من المعرض دون استخدام Photo Picker نهائياً
@@ -274,6 +275,10 @@ fun SecretVaultScreen(
         )
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
+    LaunchedEffect(Unit) {
+        SecurityCrypto.onSessionLockedCallback = { VaultThumbnailCache.clear() }
+    }
+
     LaunchedEffect(currentTab) {
         val folderType = when (currentTab) {
             0 -> VaultMediaType.PHOTO
@@ -302,6 +307,7 @@ fun SecretVaultScreen(
             currentTab in 0..2 && currentSubFolder != (savedSubFolders.firstOrNull() ?: "General") -> currentSubFolder = savedSubFolders.firstOrNull() ?: "General"
             searchQuery.isNotEmpty() -> searchQuery = ""
             else -> {
+                VaultThumbnailCache.clear()
                 SecurityCrypto.lockVaultSession(context)
                 onExitVault()
             }
@@ -443,7 +449,8 @@ fun SecretVaultScreen(
             },
             onBack = { editingSecretNote = null },
             isPrivateNote = true,
-            discardIfEmpty = secretNote.id !in secretNotes.map { it.id }
+            discardIfEmpty = secretNote.id !in secretNotes.map { it.id },
+            onPickerStateChange = onPickerStateChange
         )
         return
     }
@@ -592,8 +599,7 @@ fun SecretVaultScreen(
                                     scope.launch {
                                         val cleanupFailures = withContext(Dispatchers.IO) {
                                             selectedItems.count { item ->
-                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                blob.exists() && !blob.delete() && blob.exists()
+                                                !deleteSafeVaultBlob(context, item.encryptedFileName)
                                             }
                                         }
                                         if (cleanupFailures > 0) {
@@ -679,6 +685,7 @@ fun SecretVaultScreen(
                             }
                         }
                         IconButton(onClick = {
+                            VaultThumbnailCache.clear()
                             SecurityCrypto.lockVaultSession(context)
                             onExitVault()
                         }) {
@@ -1012,8 +1019,7 @@ fun SecretVaultScreen(
                                                                 vaultFiles = updated.toMutableList()
                                                                 scope.launch {
                                                                     val cleanupFailed = withContext(Dispatchers.IO) {
-                                                                        val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                                        blob.exists() && !blob.delete() && blob.exists()
+                                                                        !deleteSafeVaultBlob(context, item.encryptedFileName)
                                                                     }
                                                                     if (cleanupFailed) {
                                                                         CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
@@ -1117,8 +1123,7 @@ fun SecretVaultScreen(
                                                         vaultFiles = updated.toMutableList()
                                                         scope.launch {
                                                             val cleanupFailed = withContext(Dispatchers.IO) {
-                                                                val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                                                blob.exists() && !blob.delete() && blob.exists()
+                                                                !deleteSafeVaultBlob(context, item.encryptedFileName)
                                                             }
                                                             if (cleanupFailed) {
                                                                 CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed")
@@ -1331,8 +1336,7 @@ fun SecretVaultScreen(
                                 scope.launch {
                                     val cleanupFailures = withContext(Dispatchers.IO) {
                                         trashedFiles.count { item ->
-                                            val blob = File(StorageRepository.getVaultBlobDir(context), item.encryptedFileName)
-                                            blob.exists() && !blob.delete() && blob.exists()
+                                            !deleteSafeVaultBlob(context, item.encryptedFileName)
                                         }
                                     }
                                     if (cleanupFailures == 0) {
@@ -1498,6 +1502,8 @@ private fun VaultDocumentThumbnail(item: VaultFileItem, modifier: Modifier = Mod
     }
 }
 private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, targetSize: Int): Pair<Bitmap?, Long?> {
+    val cacheKey = "video_${item.id}_$targetSize"
+    VaultThumbnailCache.get(cacheKey)?.let { cached -> return cached to VaultThumbnailCache.getDuration(cacheKey) }
     var decryptedFile: File? = null
     val retriever = MediaMetadataRetriever()
     return try {
@@ -1515,9 +1521,6 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
             val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
             val videoWidth = if (rotation % 180 != 0) rawHeight else rawWidth
             val videoHeight = if (rotation % 180 != 0) rawWidth else rawHeight
-            val cacheKey = "video_${item.id}_$targetSize"
-            VaultThumbnailCache.get(cacheKey)?.let { return it to duration }
-
             fun extractFrame(timeUs: Long): Bitmap? {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 &&
                     videoWidth != null && videoHeight != null &&
@@ -1554,6 +1557,7 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
                 ).also { if (it !== frame) frame.recycle() }
             }
             VaultThumbnailCache.put(cacheKey, bitmap)
+            if (duration != null) VaultThumbnailCache.putDuration(cacheKey, duration)
             bitmap to duration
         }
     } catch (e: Exception) {
@@ -1565,6 +1569,8 @@ private fun decodeVaultVideoThumbnail(context: Context, item: VaultFileItem, tar
     }
 }
 private fun decodeVaultPdfThumbnail(context: Context, item: VaultFileItem, targetSize: Int): Bitmap? {
+    val cacheKey = "pdf_${item.id}_$targetSize"
+    VaultThumbnailCache.get(cacheKey)?.let { return it }
     var decryptedFile: File? = null
     var descriptor: ParcelFileDescriptor? = null
     var renderer: PdfRenderer? = null
@@ -1580,6 +1586,7 @@ private fun decodeVaultPdfThumbnail(context: Context, item: VaultFileItem, targe
                 Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
                     bitmap.eraseColor(android.graphics.Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    VaultThumbnailCache.put(cacheKey, bitmap)
                 }
             }
         }
@@ -1644,6 +1651,7 @@ private fun decodeExifOrientedBitmap(file: File, targetSize: Int): Bitmap? {
 }
 
 private object VaultThumbnailCache {
+    private val durationCache = ConcurrentHashMap<String, Long>()
     private val maxSizeKb = (Runtime.getRuntime().maxMemory() / 1024L / 8L)
         .toInt().coerceIn(8 * 1024, 48 * 1024)
     private val cache = object : LruCache<String, Bitmap>(maxSizeKb) {
@@ -1655,6 +1663,14 @@ private object VaultThumbnailCache {
     fun put(key: String, bitmap: Bitmap) {
         if (!bitmap.isRecycled) cache.put(key, bitmap)
     }
+    fun getDuration(key: String): Long? = durationCache[key]
+    fun putDuration(key: String, durationMs: Long) { durationCache[key] = durationMs }
+    fun clear() { cache.evictAll(); durationCache.clear() }
+}
+
+private fun deleteSafeVaultBlob(context: Context, encryptedFileName: String): Boolean {
+    val blob = StorageRepository.resolveSafeBlobFile(context, encryptedFileName) ?: return false
+    return !blob.exists() || blob.delete() || !blob.exists()
 }
 
 private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targetSize: Int): Bitmap? {
