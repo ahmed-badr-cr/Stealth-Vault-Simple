@@ -117,7 +117,7 @@ object VaultTransferManager {
         // one journal, and one foreground lifecycle active at a time.
         if (SecurityCrypto.hasActiveTransfers()) return false
         val key = try {
-            SecurityCrypto.captureTransferKey(context, journal.id)
+            SecurityCrypto.captureTransferKey(journal.id)
         } catch (_: Exception) {
             return false
         }
@@ -185,7 +185,7 @@ object VaultTransferManager {
      * retry deletion of the original. Incomplete exports are removed from the target.
      */
     fun recoverPending(context: Context) {
-        val key = SecurityCrypto.activeTransferKey(context)
+        val key = SecurityCrypto.activeTransferKey()
         context.filesDir.listFiles()?.filter {
             it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc.bak")
         }?.forEach { backup ->
@@ -349,7 +349,7 @@ class VaultTransferService : Service() {
             val powerManager = getSystemService(PowerManager::class.java)
             transferWakeLock = powerManager.newWakeLock(
                 PowerManager.PARTIAL_WAKE_LOCK,
-                "StealthVault:BackgroundTransfer"
+                "NotesApp:BackgroundTask"
             ).apply {
                 setReferenceCounted(false)
                 acquire(6L * 60L * 60L * 1000L)
@@ -556,7 +556,7 @@ class VaultTransferService : Service() {
                 manager.createNotificationChannel(
                     NotificationChannel(
                         CHANNEL_ID,
-                        "Background activity",
+                        AppLanguage.text(this, "Background activity", "نشاط في الخلفية"),
                         NotificationManager.IMPORTANCE_LOW
                     ).apply {
                         setSound(null, null)
