@@ -1182,13 +1182,13 @@ fun SecretVaultScreen(
                                                                 if (saved) vaultFiles = updated
                                                                 else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
                                                             }
-                                                        }, modifier = Modifier.size(30.dp)) {
+                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
                                                             Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent,
                                                                 modifier = Modifier.size(18.dp))
                                                         }
                                                         IconButton(onClick = {
                                                             pendingPermanentDeleteFiles = listOf(item)
-                                                        }, modifier = Modifier.size(30.dp)) {
+                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
                                                             Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger,
                                                                 modifier = Modifier.size(18.dp))
                                                         }
@@ -1197,7 +1197,7 @@ fun SecretVaultScreen(
                                                             pendingRestoreItems = listOf(item)
                                                             onPickerStateChange(true)
                                                             launchRestorePicker()
-                                                        }, modifier = Modifier.size(30.dp)) {
+                                                        }, modifier = Modifier.size(32.dp).clip(CircleShape).background(AmoledPalette.Canvas.copy(alpha = 0.72f)).border(1.dp, AmoledPalette.Border, CircleShape)) {
                                                             Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent,
                                                                 modifier = Modifier.size(18.dp))
                                                         }
