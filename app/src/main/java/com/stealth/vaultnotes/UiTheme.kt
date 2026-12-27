@@ -42,11 +42,22 @@ private val AmoledDarkColorScheme = darkColorScheme(
     onPrimary = AmoledPalette.OnAccent,
     primaryContainer = AmoledPalette.AccentMuted,
     onPrimaryContainer = AmoledPalette.Accent,
+    secondary = AmoledPalette.Accent,
+    onSecondary = AmoledPalette.OnAccent,
+    secondaryContainer = AmoledPalette.AccentMuted,
+    onSecondaryContainer = AmoledPalette.Accent,
+    surfaceContainerLowest = AmoledPalette.Canvas,
+    surfaceContainerLow = AmoledPalette.Chrome,
+    surfaceContainer = AmoledPalette.Card,
+    surfaceContainerHigh = AmoledPalette.CardElevated,
+    surfaceContainerHighest = AmoledPalette.CardElevated,
+    outline = AmoledPalette.Border,
+    outlineVariant = AmoledPalette.Border,
+    scrim = Color(0xCC000000),
     error = AmoledPalette.Danger,
     onBackground = AmoledPalette.TextPrimary,
     onSurface = AmoledPalette.TextPrimary,
-    onSurfaceVariant = AmoledPalette.TextSecondary,
-    outline = AmoledPalette.Border
+    onSurfaceVariant = AmoledPalette.TextSecondary
 )
 
 @Composable
