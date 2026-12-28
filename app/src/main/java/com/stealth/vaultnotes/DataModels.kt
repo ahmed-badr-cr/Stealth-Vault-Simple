@@ -11,6 +11,9 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
+internal fun vaultStoragePrefix(mode: VaultMode): String = if (mode == VaultMode.DECOY) "decoy_" else ""
+internal fun vaultBlobDirName(mode: VaultMode): String = if (mode == VaultMode.DECOY) "decoy_vault_blobs" else "vault_blobs"
+
 private val WORD_SPLIT_REGEX = "\\s+".toRegex()
 
 internal fun canonicalizeVaultSubFolder(raw: String?): String {
@@ -71,10 +74,10 @@ internal fun isSafeBlobFileName(name: String?): Boolean =
         !name.contains('/') && !name.contains('\\') && !name.contains('\u0000')
 
 object StorageRepository {
-    internal fun resolveSafeBlobFile(context: Context, encryptedFileName: String?): File? {
+    internal fun resolveSafeBlobFile(context: Context, encryptedFileName: String?, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): File? {
         if (!isSafeBlobFileName(encryptedFileName)) return null
         return runCatching {
-            val blobDir = File(context.filesDir, "vault_blobs")
+            val blobDir = File(context.filesDir, vaultBlobDirName(mode))
             val candidate = File(blobDir, encryptedFileName!!)
             candidate.canonicalFile.takeIf { it.parentFile == blobDir.canonicalFile }
         }.getOrNull()
@@ -96,14 +99,14 @@ object StorageRepository {
     private const val THIRTY_DAYS_MS = 30L * 24 * 60 * 60 * 1000L
 
     @Volatile private var publicNotesUnreadable = false
-    @Volatile private var vaultIndexUnreadable = false
-    @Volatile private var secretNotesUnreadable = false
-    private val unreadableFolderIndexes = ConcurrentHashMap.newKeySet<VaultMediaType>()
+    private val unreadableVaultIndexes = ConcurrentHashMap.newKeySet<VaultMode>()
+    private val unreadableSecretNotes = ConcurrentHashMap.newKeySet<VaultMode>()
+    private val unreadableFolderIndexes = ConcurrentHashMap.newKeySet<Pair<VaultMode, VaultMediaType>>()
 
     fun hasPublicNotesReadError(): Boolean = publicNotesUnreadable
 
-    fun hasVaultStorageReadError(): Boolean =
-        vaultIndexUnreadable || secretNotesUnreadable || unreadableFolderIndexes.isNotEmpty()
+    fun hasVaultStorageReadError(mode: VaultMode = SecurityCrypto.getActiveVaultMode()): Boolean =
+        mode in unreadableVaultIndexes || mode in unreadableSecretNotes || unreadableFolderIndexes.any { it.first == mode }
 
     private fun recoverAtomicBackup(target: File) {
         val parent = target.parentFile ?: return
@@ -159,8 +162,12 @@ object StorageRepository {
     }
 
     private fun publicNotesFile(context: Context) = File(context.filesDir, "public_notes.json")
-    private fun secretNotesFile(context: Context) = File(context.filesDir, "vault_secret_notes.enc")
-    private fun vaultIndexFile(context: Context) = File(context.filesDir, "vault_index.enc")
+    private fun secretNotesFile(context: Context, mode: VaultMode) = File(context.filesDir, "${vaultStoragePrefix(mode)}vault_secret_notes.enc")
+    private fun vaultIndexFile(context: Context, mode: VaultMode) = File(context.filesDir, "${vaultStoragePrefix(mode)}vault_index.enc")
+    internal fun hasVaultIndexOnDisk(context: Context, mode: VaultMode): Boolean {
+        val file = vaultIndexFile(context, mode)
+        return file.exists() || File(context.filesDir, file.name + ".bak").exists()
+    }
 
     internal fun sanitizeNote(note: NoteItem, forceSecret: Boolean? = null): NoteItem {
         return note.copy(
@@ -258,11 +265,11 @@ object StorageRepository {
     }
 
     @Synchronized
-    fun loadSecretNotes(context: Context): MutableList<NoteItem> {
-        val file = secretNotesFile(context)
+    fun loadSecretNotes(context: Context, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): MutableList<NoteItem> {
+        val file = secretNotesFile(context, mode)
         recoverAtomicBackup(file)
         if (!file.exists()) {
-            secretNotesUnreadable = File(file.parentFile, file.name + ".bak").exists()
+            if (File(file.parentFile, file.name + ".bak").exists()) unreadableSecretNotes.add(mode) else unreadableSecretNotes.remove(mode)
             return mutableListOf()
         }
         return try {
@@ -273,7 +280,7 @@ object StorageRepository {
                 ?: throw IllegalStateException("Private notes index is empty or invalid")
             val list = rawList.filterNotNull().map { sanitizeNote(it, forceSecret = true) }.toMutableList()
             val now = System.currentTimeMillis()
-            secretNotesUnreadable = false
+            unreadableSecretNotes.remove(mode)
             var migrated = rawList.filterNotNull().any { it.reminderTime != null }
             list.forEach {
                 if (it.isTrashed && it.trashedAt == null) {
@@ -284,7 +291,7 @@ object StorageRepository {
             val (expired, activeRows) = list.partition { it.isTrashed && it.trashedAt != null && (now - it.trashedAt!!) > THIRTY_DAYS_MS }
             val active = activeRows.toMutableList()
             if (expired.isNotEmpty() || migrated) {
-                if (saveSecretNotes(context, active)) active else list
+                if (saveSecretNotes(context, active, mode)) active else list
             } else {
                 list
             }
@@ -292,18 +299,18 @@ object StorageRepository {
             mutableListOf()
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository private notes read failed", e)
-            secretNotesUnreadable = true
+            unreadableSecretNotes.add(mode)
             mutableListOf()
         }
     }
 
     @Synchronized
-    fun saveSecretNotes(context: Context, notes: List<NoteItem>): Boolean {
-        if (secretNotesUnreadable) return false
+    fun saveSecretNotes(context: Context, notes: List<NoteItem>, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): Boolean {
+        if (mode in unreadableSecretNotes) return false
         return try {
             val clean = notes.map { sanitizeNote(it, forceSecret = true) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(clean).toByteArray(Charsets.UTF_8))
-            writeAtomically(context, secretNotesFile(context), encrypted)
+            writeAtomically(context, secretNotesFile(context, mode), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository private notes write failed", e)
             false
@@ -311,14 +318,14 @@ object StorageRepository {
     }
 
     @Synchronized
-    fun loadVaultFiles(context: Context): MutableList<VaultFileItem> {
-        val file = vaultIndexFile(context)
+    fun loadVaultFiles(context: Context, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): MutableList<VaultFileItem> {
+        val file = vaultIndexFile(context, mode)
         recoverAtomicBackup(file)
         // Do not create a missing blob directory while loading: an existing index
         // with a missing directory must be treated as a storage error, not an empty vault.
-        val blobDir = File(context.filesDir, "vault_blobs")
+        val blobDir = File(context.filesDir, vaultBlobDirName(mode))
         if (!file.exists()) {
-            vaultIndexUnreadable = File(file.parentFile, file.name + ".bak").exists()
+            if (File(file.parentFile, file.name + ".bak").exists()) unreadableVaultIndexes.add(mode) else unreadableVaultIndexes.remove(mode)
             return mutableListOf()
         }
         return try {
@@ -334,7 +341,7 @@ object StorageRepository {
             if (list.isNotEmpty()) check(blobDir.exists() && blobDir.isDirectory && blobDir.canRead()) {
                 "Vault blob directory is not readable"
             }
-            vaultIndexUnreadable = false
+            unreadableVaultIndexes.remove(mode)
             var needsResave = rawList.size != list.size || rawList.filterNotNull().zip(list).any { (raw, clean) -> raw != clean }
             val existingBlobs = list.toMutableList()
 
@@ -350,8 +357,8 @@ object StorageRepository {
             val active = activeRows.toMutableList()
 
             if (expired.isNotEmpty() || needsResave) {
-                if (saveVaultFiles(context, active)) {
-                    expired.forEach { resolveSafeBlobFile(context, it.encryptedFileName)?.delete() }
+                if (saveVaultFiles(context, active, mode)) {
+                    expired.forEach { resolveSafeBlobFile(context, it.encryptedFileName, mode)?.delete() }
                     active
                 } else {
                     existingBlobs
@@ -363,18 +370,18 @@ object StorageRepository {
             mutableListOf()
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository vault index read failed", e)
-            vaultIndexUnreadable = true
+            unreadableVaultIndexes.add(mode)
             mutableListOf()
         }
     }
 
     @Synchronized
-    fun saveVaultFiles(context: Context, files: List<VaultFileItem>): Boolean {
-        if (vaultIndexUnreadable) return false
+    fun saveVaultFiles(context: Context, files: List<VaultFileItem>, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): Boolean {
+        if (mode in unreadableVaultIndexes) return false
         return try {
             val clean = files.mapNotNull { sanitizeVaultFileItem(it) }
             val encrypted = SecurityCrypto.encryptBytes(context, gson.toJson(clean).toByteArray(Charsets.UTF_8))
-            writeAtomically(context, vaultIndexFile(context), encrypted)
+            writeAtomically(context, vaultIndexFile(context, mode), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository vault index write failed", e)
             false
@@ -388,16 +395,17 @@ object StorageRepository {
     @Synchronized
     internal fun loadVaultFilesForTransfer(
         context: Context,
-        key: javax.crypto.SecretKey
+        key: javax.crypto.SecretKey,
+        mode: VaultMode = VaultMode.PRIMARY
     ): MutableList<VaultFileItem>? {
-        if (vaultIndexUnreadable) return null
-        val file = vaultIndexFile(context)
+        if (mode in unreadableVaultIndexes) return null
+        val file = vaultIndexFile(context, mode)
         recoverAtomicBackup(file)
         if (!file.exists()) {
             return if (File(file.parentFile, file.name + ".bak").exists()) null else mutableListOf()
         }
         return try {
-            val blobDir = File(context.filesDir, "vault_blobs")
+            val blobDir = File(context.filesDir, vaultBlobDirName(mode))
             val json = String(
                 SecurityCrypto.decryptBytesForTransfer(key, file.readBytes()),
                 Charsets.UTF_8
@@ -423,15 +431,16 @@ object StorageRepository {
     internal fun saveVaultFilesForTransfer(
         context: Context,
         files: List<VaultFileItem>,
-        key: javax.crypto.SecretKey
+        key: javax.crypto.SecretKey,
+        mode: VaultMode = VaultMode.PRIMARY
     ): Boolean {
-        if (vaultIndexUnreadable) return false
+        if (mode in unreadableVaultIndexes) return false
         return try {
             val encrypted = SecurityCrypto.encryptBytesForTransfer(
                 key,
                 gson.toJson(files.mapNotNull { sanitizeVaultFileItem(it) }).toByteArray(Charsets.UTF_8)
             )
-            writeAtomically(context, vaultIndexFile(context), encrypted)
+            writeAtomically(context, vaultIndexFile(context, mode), encrypted)
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository transfer index write failed", e)
             false
@@ -442,25 +451,26 @@ object StorageRepository {
     internal fun updateVaultFilesForTransfer(
         context: Context,
         key: javax.crypto.SecretKey,
+        mode: VaultMode = VaultMode.PRIMARY,
         update: (MutableList<VaultFileItem>) -> List<VaultFileItem>
     ): Boolean {
-        val current = loadVaultFilesForTransfer(context, key) ?: return false
+        val current = loadVaultFilesForTransfer(context, key, mode) ?: return false
         val updated = update(current)
-        return saveVaultFilesForTransfer(context, updated, key)
+        return saveVaultFilesForTransfer(context, updated, key, mode)
     }
 
-    private fun vaultFoldersFile(context: Context, mediaType: VaultMediaType): File =
-        File(context.filesDir, "vault_folders_${mediaType.name.lowercase(Locale.ROOT)}.enc")
+    private fun vaultFoldersFile(context: Context, mediaType: VaultMediaType, mode: VaultMode): File =
+        File(context.filesDir, "${vaultStoragePrefix(mode)}vault_folders_${mediaType.name.lowercase(Locale.ROOT)}.enc")
 
     @Synchronized
-    fun loadVaultFolders(context: Context, mediaType: VaultMediaType): MutableList<String> {
-        val file = vaultFoldersFile(context, mediaType)
+    fun loadVaultFolders(context: Context, mediaType: VaultMediaType, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): MutableList<String> {
+        val file = vaultFoldersFile(context, mediaType, mode)
         recoverAtomicBackup(file)
         if (!file.exists()) {
             if (File(file.parentFile, file.name + ".bak").exists()) {
-                unreadableFolderIndexes.add(mediaType)
+                unreadableFolderIndexes.add(mode to mediaType)
             } else {
-                unreadableFolderIndexes.remove(mediaType)
+                unreadableFolderIndexes.remove(mode to mediaType)
             }
             return mutableListOf("General")
         }
@@ -469,27 +479,27 @@ object StorageRepository {
             val type = object : TypeToken<MutableList<String?>>() {}.type
             val folders: MutableList<String?> = gson.fromJson(json, type)
                 ?: throw IllegalStateException("Folder index is empty or invalid")
-            unreadableFolderIndexes.remove(mediaType)
+            unreadableFolderIndexes.remove(mode to mediaType)
             val clean = folders.filterNotNull().map { it.trim() }.filter { it.isNotEmpty() }
                 .map { canonicalizeVaultSubFolder(it) }
                 .distinctBy { it.lowercase(Locale.ROOT) }
                 .toMutableList().apply { removeAll { it == "General" }; add(0, "General") }
-            if (folders.filterNotNull() != clean) saveVaultFolders(context, mediaType, clean)
+            if (folders.filterNotNull() != clean) saveVaultFolders(context, mediaType, clean, mode)
             clean
         } catch (_: VaultSessionLockedException) {
             mutableListOf("General")
         } catch (e: Exception) {
             CrashReportManager.recordEvent(context, "StorageRepository folder index read failed", e)
-            unreadableFolderIndexes.add(mediaType)
+            unreadableFolderIndexes.add(mode to mediaType)
             mutableListOf("General")
         }
     }
 
     @Synchronized
-    fun saveVaultFolders(context: Context, mediaType: VaultMediaType, folders: List<String>): Boolean {
-        if (mediaType in unreadableFolderIndexes) return false
+    fun saveVaultFolders(context: Context, mediaType: VaultMediaType, folders: List<String>, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): Boolean {
+        if ((mode to mediaType) in unreadableFolderIndexes) return false
         return try {
-            val target = vaultFoldersFile(context, mediaType)
+            val target = vaultFoldersFile(context, mediaType, mode)
             val cleanList = folders.map { it.trim() }.filter { it.isNotEmpty() }
                 .map { canonicalizeVaultSubFolder(it) }
                 .distinctBy { it.lowercase(Locale.ROOT) }
@@ -502,9 +512,24 @@ object StorageRepository {
         }
     }
 
-    fun getVaultBlobDir(context: Context): File {
-        val dir = File(context.filesDir, "vault_blobs")
+    fun getVaultBlobDir(context: Context, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): File {
+        val dir = File(context.filesDir, vaultBlobDirName(mode))
         if (!dir.exists()) dir.mkdirs()
         return dir
     }
+    @Synchronized
+    internal fun wipeDecoyStorage(context: Context) {
+        val filesDir = context.filesDir
+        filesDir.listFiles()?.filter { file ->
+            file.name.startsWith("decoy_vault_index.enc") ||
+                file.name.startsWith("decoy_vault_secret_notes.enc") ||
+                (file.name.startsWith("decoy_vault_folders_") && file.name.contains(".enc")) ||
+                (file.name.startsWith("decoy_vault_transfer_") && file.name.contains(".enc"))
+        }?.forEach { it.deleteRecursively() }
+        File(filesDir, vaultBlobDirName(VaultMode.DECOY)).deleteRecursively()
+        unreadableVaultIndexes.remove(VaultMode.DECOY)
+        unreadableSecretNotes.remove(VaultMode.DECOY)
+        unreadableFolderIndexes.removeAll { it.first == VaultMode.DECOY }
+    }
+
 }
