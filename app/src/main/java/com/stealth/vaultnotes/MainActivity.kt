@@ -4,6 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
@@ -74,6 +77,16 @@ class MainActivity : ComponentActivity() {
     @Volatile private var isVaultPickerActive = false
     @Volatile private var isVaultUnlockInProgress = false
     private var isActivityResumed = false
+    private val autoLockHandler = Handler(Looper.getMainLooper())
+    private var lastInteractionResetElapsed = 0L
+    private val autoLockRunnable = Runnable {
+        if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
+            SecurityCrypto.lockVaultSession(this)
+            isVaultOpenState.value = false
+            syncPanicSensor()
+            cancelAutoLockTimer()
+        }
+    }
 
     override fun attachBaseContext(newBase: Context) {
         originalBaseContext = newBase
@@ -103,6 +116,7 @@ class MainActivity : ComponentActivity() {
             if (isVaultOpenState.value) {
                 runOnUiThread {
                     triggerSubtleVibration()
+                    cancelAutoLockTimer()
                     SecurityCrypto.lockVaultSession(this)
                     isVaultOpenState.value = false
                     syncPanicSensor()
@@ -127,11 +141,20 @@ class MainActivity : ComponentActivity() {
                     printContext = originalBaseContext ?: this@MainActivity,
                     isVaultOpen = isVaultOpenState.value,
                     onVaultStateChange = { open ->
-                        if (!open) SecurityCrypto.lockVaultSession(this)
+                        if (!open) {
+                            SecurityCrypto.lockVaultSession(this)
+                            cancelAutoLockTimer()
+                        } else {
+                            lastInteractionResetElapsed = SystemClock.elapsedRealtime()
+                        }
                         isVaultOpenState.value = open
                         syncPanicSensor()
+                        if (open) resetAutoLockTimer()
                     },
-                    onVaultPickerStateChange = { isVaultPickerActive = it },
+                    onVaultPickerStateChange = {
+                        isVaultPickerActive = it
+                        if (it) cancelAutoLockTimer() else resetAutoLockTimer()
+                    },
                     onVaultUnlockProgressChange = { isVaultUnlockInProgress = it },
                     isVaultUnlockProgressActive = { isVaultUnlockInProgress },
                     )
@@ -141,7 +164,42 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncPanicSensor() {
-        if (isActivityResumed && isVaultOpenState.value) panicSensor?.start() else panicSensor?.stop()
+        val flip = VaultSettings.isPanicFlipEnabled(this)
+        val shake = VaultSettings.isPanicShakeEnabled(this)
+        panicSensor?.updateSettings(flip, shake)
+        if (isActivityResumed && isVaultOpenState.value && (flip || shake)) {
+            panicSensor?.start()
+        } else {
+            panicSensor?.stop()
+        }
+    }
+
+    private fun cancelAutoLockTimer() {
+        autoLockHandler.removeCallbacks(autoLockRunnable)
+    }
+
+    private fun resetAutoLockTimer() {
+        cancelAutoLockTimer()
+        val timeoutMs = VaultSettings.getAutoLockTimeoutMs(this)
+        if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive && timeoutMs > 0L) {
+            autoLockHandler.postDelayed(autoLockRunnable, timeoutMs)
+        }
+    }
+
+    internal fun applyVaultSettings() {
+        syncPanicSensor()
+        resetAutoLockTimer()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastInteractionResetElapsed >= 1000L) {
+                lastInteractionResetElapsed = now
+                resetAutoLockTimer()
+            }
+        }
     }
 
     private fun triggerSubtleVibration() {
@@ -161,14 +219,17 @@ class MainActivity : ComponentActivity() {
         isVaultPickerActive = false
         isActivityResumed = true
         syncPanicSensor()
+        resetAutoLockTimer()
     }
     override fun onPause() {
         super.onPause()
+        cancelAutoLockTimer()
         isActivityResumed = false
         syncPanicSensor()
     }
 
     override fun onStop() {
+        cancelAutoLockTimer()
         if ((isVaultOpenState.value || isVaultUnlockInProgress) && !isChangingConfigurations && !isVaultPickerActive) {
             SecurityCrypto.lockVaultSession(this)
             isVaultOpenState.value = false
@@ -188,6 +249,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        cancelAutoLockTimer()
         if (!isChangingConfigurations) {
             SecurityCrypto.lockVaultSession(this)
         }
