@@ -25,6 +25,10 @@ import javax.crypto.spec.PBEKeySpec
 import javax.crypto.spec.SecretKeySpec
 import java.util.concurrent.ConcurrentHashMap
 
+enum class VaultMode { PRIMARY, DECOY }
+enum class PasscodeUpdateResult { SUCCESS, WRONG_CURRENT, COLLIDES_WITH_OTHER, INVALID_INPUT, FAILED }
+internal data class TransferSessionScope(val key: SecretKey, val mode: VaultMode)
+
 internal class VaultSessionLockedException(message: String) : IllegalStateException(message)
 
 object SecurityCrypto {
@@ -32,6 +36,8 @@ object SecurityCrypto {
     private const val KEY_PASS_HASH = "pass_hash"
     private const val KEY_AES_RAW = "aes_key_hex"
     private const val KEY_AES_WRAPPED = "aes_key_wrapped"
+    private const val KEY_DECOY_PASS_HASH = "decoy_pass_hash"
+    private const val KEY_DECOY_AES_WRAPPED = "decoy_aes_key_wrapped"
     private const val KEYSTORE_ALIAS = "StealthVaultMasterKey"
     private const val PBKDF2_ITERATIONS = 120_000
     private const val PBKDF2_BITS = 256
@@ -45,43 +51,47 @@ object SecurityCrypto {
     @Volatile
     private var sessionGeneration = 0L
 
+    @Volatile
+    private var activeVaultMode: VaultMode = VaultMode.PRIMARY
+
     private val sessionLock = Any()
     @Volatile internal var onSessionLockedCallback: (() -> Unit)? = null
-    private val transferKeys = ConcurrentHashMap<String, SecretKey>()
+    private val transferScopes = ConcurrentHashMap<String, TransferSessionScope>()
 
-    /**
-     * Captures a narrowly scoped in-memory key reference for a transfer explicitly
-     * started while the vault is unlocked. Locking the UI still clears the normal
-     * session key; only this already-authorized transfer retains its own reference.
-     */
-    internal fun captureTransferKey(transferId: String): SecretKey {
+    internal fun captureTransferScope(transferId: String): TransferSessionScope {
         require(transferId.isNotBlank())
-        val key = synchronized(sessionLock) {
+        return synchronized(sessionLock) {
             if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
-            cachedAesKey ?: throw IllegalStateException("Vault key is not ready for transfer")
+            val scope = TransferSessionScope(
+                cachedAesKey ?: throw IllegalStateException("Vault key is not ready for transfer"),
+                activeVaultMode
+            )
+            check(transferScopes.putIfAbsent(transferId, scope) == null) { "Transfer key already exists" }
+            scope
         }
-        check(transferKeys.putIfAbsent(transferId, key) == null) {
-            "Transfer key already exists"
-        }
-        return key
     }
 
-    internal fun transferKey(transferId: String): SecretKey? = transferKeys[transferId]
+    internal fun captureTransferKey(transferId: String): SecretKey = captureTransferScope(transferId).key
+    internal fun transferScope(transferId: String): TransferSessionScope? = transferScopes[transferId]
+    internal fun transferKey(transferId: String): SecretKey? = transferScopes[transferId]?.key
+    internal fun finishTransferKey(transferId: String) { transferScopes.remove(transferId) }
+    fun hasActiveTransfers(): Boolean = transferScopes.isNotEmpty()
 
-    internal fun finishTransferKey(transferId: String) {
-        transferKeys.remove(transferId)
+    fun getActiveVaultMode(): VaultMode = synchronized(sessionLock) { activeVaultMode }
+    fun isDecoySession(): Boolean = synchronized(sessionLock) {
+        vaultSessionUnlocked && activeVaultMode == VaultMode.DECOY
     }
+    fun isDecoyPasscodeConfigured(context: Context): Boolean =
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).contains(KEY_DECOY_PASS_HASH)
 
-    fun hasActiveTransfers(): Boolean = transferKeys.isNotEmpty()
+    fun isVaultSessionUnlocked(): Boolean = synchronized(sessionLock) { vaultSessionUnlocked }
 
-    fun isVaultSessionUnlocked(): Boolean = synchronized(sessionLock) {
-        vaultSessionUnlocked
-    }
-
-    internal fun activeTransferKey(): SecretKey = synchronized(sessionLock) {
+    internal fun activeTransferScope(): TransferSessionScope = synchronized(sessionLock) {
         if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
-        cachedAesKey ?: throw IllegalStateException("Vault key is not ready")
+        TransferSessionScope(cachedAesKey ?: throw IllegalStateException("Vault key is not ready"), activeVaultMode)
     }
+
+    internal fun activeTransferKey(): SecretKey = activeTransferScope().key
 
     internal fun encryptBytesForTransfer(key: SecretKey, plain: ByteArray): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
@@ -104,13 +114,10 @@ object SecurityCrypto {
         require(passcode.isNotBlank())
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         check(!prefs.contains(KEY_PASS_HASH)) { "Passcode is already set; use changePasscode" }
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val hash = derivePasscode(passcode, salt, PBKDF2_ITERATIONS)
-        val encoded = "pbkdf2\$" + PBKDF2_ITERATIONS + "\$" +
-            Base64.encodeToString(salt, Base64.NO_WRAP) + "\$" +
-            Base64.encodeToString(hash, Base64.NO_WRAP)
+        val encoded = encodePasscodeHash(passcode)
         synchronized(sessionLock) {
             vaultSessionUnlocked = true
+            activeVaultMode = VaultMode.PRIMARY
             sessionGeneration++
         }
         try {
@@ -119,6 +126,7 @@ object SecurityCrypto {
         } finally {
             synchronized(sessionLock) {
                 vaultSessionUnlocked = false
+                activeVaultMode = VaultMode.PRIMARY
                 sessionGeneration++
                 cachedAesKey = null
             }
@@ -129,85 +137,162 @@ object SecurityCrypto {
     fun verifyPasscode(context: Context, input: String): Boolean {
         if (input.isBlank()) return false
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_PASS_HASH, null) ?: return false
-        val valid = if (!saved.startsWith("pbkdf2\$")) {
-            val matches = MessageDigest.isEqual(saved.toByteArray(Charsets.UTF_8), sha256(input).toByteArray(Charsets.UTF_8))
-            if (matches) upgradeLegacyPasscode(prefs, input)
-            matches
-        } else {
-            try {
-                val parts = saved.split("\$")
-                if (parts.size != 4) false else {
-                    val iterations = parts[1].toInt()
-                    if (iterations !in 50_000..2_000_000) false
-                    else {
-                        val expected = Base64.decode(parts[3], Base64.NO_WRAP)
-                        val salt = Base64.decode(parts[2], Base64.NO_WRAP)
-                        MessageDigest.isEqual(expected, derivePasscode(input, salt, iterations))
-                    }
-                }
-            } catch (_: Exception) {
-                false
-            }
+        val primary = verifySavedHash(prefs.getString(KEY_PASS_HASH, null), input)
+        val decoy = if (!primary.first) verifySavedHash(prefs.getString(KEY_DECOY_PASS_HASH, null), input) else false to false
+        val matchedMode = when {
+            primary.first -> VaultMode.PRIMARY
+            decoy.first -> VaultMode.DECOY
+            else -> return false
         }
-        if (valid) {
+        if (primary.first && primary.second) upgradeLegacyPasscode(prefs, KEY_PASS_HASH, input)
+        if (decoy.first && decoy.second) upgradeLegacyPasscode(prefs, KEY_DECOY_PASS_HASH, input)
+        synchronized(sessionLock) {
+            vaultSessionUnlocked = true
+            activeVaultMode = matchedMode
+            cachedAesKey = null
+            sessionGeneration++
+        }
+        try {
+            ensureAesKey(context, matchedMode)
+        } catch (e: Exception) {
             synchronized(sessionLock) {
-                vaultSessionUnlocked = true
+                vaultSessionUnlocked = false
+                activeVaultMode = VaultMode.PRIMARY
                 sessionGeneration++
+                cachedAesKey = null
             }
-            try {
-                ensureAesKey(context)
-            } catch (e: Exception) {
-                synchronized(sessionLock) {
-                    vaultSessionUnlocked = false
-                    sessionGeneration++
-                    cachedAesKey = null
-                }
-                throw e
-            }
+            throw e
         }
-        return valid
+        return true
     }
 
     @Synchronized
-    fun changePasscode(context: Context, currentPasscode: String, newPasscode: String): Boolean {
-        if (currentPasscode.isBlank() || newPasscode.isBlank()) return false
-        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val saved = prefs.getString(KEY_PASS_HASH, null) ?: return false
-        val valid = if (!saved.startsWith("pbkdf2\$")) {
-            MessageDigest.isEqual(
-                saved.toByteArray(Charsets.UTF_8),
-                sha256(currentPasscode).toByteArray(Charsets.UTF_8)
-            )
-        } else {
-            try {
-                val parts = saved.split("\$")
-                if (parts.size != 4) false else {
-                    val iterations = parts[1].toInt()
-                    if (iterations !in 50_000..2_000_000) false else {
-                        val salt = Base64.decode(parts[2], Base64.NO_WRAP)
-                        val expected = Base64.decode(parts[3], Base64.NO_WRAP)
-                        MessageDigest.isEqual(expected, derivePasscode(currentPasscode, salt, iterations))
-                    }
-                }
-            } catch (_: Exception) {
-                false
-            }
+    fun changeActiveSessionPasscode(
+        context: Context,
+        currentPasscode: String,
+        newPasscode: String
+    ): PasscodeUpdateResult {
+        if (currentPasscode.isBlank() || newPasscode.isBlank()) return PasscodeUpdateResult.INVALID_INPUT
+        val mode = synchronized(sessionLock) {
+            if (!vaultSessionUnlocked) return PasscodeUpdateResult.FAILED
+            activeVaultMode
         }
-        if (!valid) return false
-        val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val encoded = "pbkdf2\$" + PBKDF2_ITERATIONS + "\$" +
-            Base64.encodeToString(salt, Base64.NO_WRAP) + "\$" +
-            Base64.encodeToString(derivePasscode(newPasscode, salt, PBKDF2_ITERATIONS), Base64.NO_WRAP)
-        return prefs.edit().putString(KEY_PASS_HASH, encoded).commit()
+        val targetKey = if (mode == VaultMode.DECOY) KEY_DECOY_PASS_HASH else KEY_PASS_HASH
+        val otherKey = if (mode == VaultMode.DECOY) KEY_PASS_HASH else KEY_DECOY_PASS_HASH
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!verifySavedHash(prefs.getString(targetKey, null), currentPasscode).first) {
+            return PasscodeUpdateResult.WRONG_CURRENT
+        }
+        val otherSaved = prefs.getString(otherKey, null)
+        if (otherSaved != null && verifySavedHash(otherSaved, newPasscode).first) {
+            return PasscodeUpdateResult.COLLIDES_WITH_OTHER
+        }
+        return if (prefs.edit().putString(targetKey, encodePasscodeHash(newPasscode)).commit()) {
+            PasscodeUpdateResult.SUCCESS
+        } else PasscodeUpdateResult.FAILED
     }
 
-    private fun upgradeLegacyPasscode(prefs: android.content.SharedPreferences, input: String) {
+    @Synchronized
+    fun changePasscode(context: Context, currentPasscode: String, newPasscode: String): Boolean =
+        changeActiveSessionPasscode(context, currentPasscode, newPasscode) == PasscodeUpdateResult.SUCCESS
+
+    @Synchronized
+    fun setOrUpdateDecoyPasscode(
+        context: Context,
+        primaryPasscode: String,
+        decoyPasscode: String
+    ): PasscodeUpdateResult {
+        if (!synchronized(sessionLock) { vaultSessionUnlocked && activeVaultMode == VaultMode.PRIMARY }) {
+            return PasscodeUpdateResult.FAILED
+        }
+        if (primaryPasscode.isBlank() || decoyPasscode.isBlank()) return PasscodeUpdateResult.INVALID_INPUT
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!verifySavedHash(prefs.getString(KEY_PASS_HASH, null), primaryPasscode).first) {
+            return PasscodeUpdateResult.WRONG_CURRENT
+        }
+        if (decoyPasscode == primaryPasscode) return PasscodeUpdateResult.COLLIDES_WITH_OTHER
+        if (!prefs.contains(KEY_DECOY_AES_WRAPPED)) initializeDecoyKey(context, prefs)
+        return if (prefs.edit().putString(KEY_DECOY_PASS_HASH, encodePasscodeHash(decoyPasscode)).commit()) {
+            PasscodeUpdateResult.SUCCESS
+        } else PasscodeUpdateResult.FAILED
+    }
+
+    @Synchronized
+    fun disableDecoyVault(
+        context: Context,
+        primaryPasscode: String,
+        wipeDecoyData: Boolean
+    ): PasscodeUpdateResult {
+        if (!synchronized(sessionLock) { vaultSessionUnlocked && activeVaultMode == VaultMode.PRIMARY } ||
+            hasActiveTransfers()) return PasscodeUpdateResult.FAILED
+        if (primaryPasscode.isBlank()) return PasscodeUpdateResult.INVALID_INPUT
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (!verifySavedHash(prefs.getString(KEY_PASS_HASH, null), primaryPasscode).first) {
+            return PasscodeUpdateResult.WRONG_CURRENT
+        }
+        val editor = prefs.edit().remove(KEY_DECOY_PASS_HASH)
+        if (wipeDecoyData) editor.remove(KEY_DECOY_AES_WRAPPED)
+        if (!editor.commit()) return PasscodeUpdateResult.FAILED
+        if (wipeDecoyData) StorageRepository.wipeDecoyStorage(context)
+        return PasscodeUpdateResult.SUCCESS
+    }
+
+    private fun initializeDecoyKey(
+        context: Context,
+        prefs: android.content.SharedPreferences
+    ) {
+        if (prefs.contains(KEY_DECOY_AES_WRAPPED)) return
+        check(!hasExistingEncryptedVaultData(context, VaultMode.DECOY)) {
+            "Vault encryption key is missing; refusing to generate a replacement for existing encrypted data"
+        }
+        val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
+        try {
+            val wrapped = wrapDataKey(getOrCreateKeystoreKey(), raw)
+            check(prefs.edit().putString(KEY_DECOY_AES_WRAPPED, wrapped).commit()) {
+                "Unable to save encryption key"
+            }
+        } finally {
+            raw.fill(0)
+        }
+    }
+
+    private fun encodePasscodeHash(passcode: String): String {
         val salt = ByteArray(16).also { SecureRandom().nextBytes(it) }
-        val encoded = "pbkdf2\$" + PBKDF2_ITERATIONS + "\$" +
+        val hash = derivePasscode(passcode, salt, PBKDF2_ITERATIONS)
+        return "pbkdf2\$" + PBKDF2_ITERATIONS + "\$" +
             Base64.encodeToString(salt, Base64.NO_WRAP) + "\$" +
-            Base64.encodeToString(derivePasscode(input, salt, PBKDF2_ITERATIONS), Base64.NO_WRAP)
-        prefs.edit().putString(KEY_PASS_HASH, encoded).commit()
+            Base64.encodeToString(hash, Base64.NO_WRAP)
+    }
+
+    private fun verifySavedHash(saved: String?, input: String): Pair<Boolean, Boolean> {
+        if (saved == null) return false to false
+        if (!saved.startsWith("pbkdf2\$")) {
+            val matches = MessageDigest.isEqual(
+                saved.toByteArray(Charsets.UTF_8),
+                sha256(input).toByteArray(Charsets.UTF_8)
+            )
+            return matches to matches
+        }
+        val matches = try {
+            val parts = saved.split("\$")
+            if (parts.size != 4) false else {
+                val iterations = parts[1].toInt()
+                if (iterations !in 50_000..2_000_000) false else {
+                    val expected = Base64.decode(parts[3], Base64.NO_WRAP)
+                    val salt = Base64.decode(parts[2], Base64.NO_WRAP)
+                    MessageDigest.isEqual(expected, derivePasscode(input, salt, iterations))
+                }
+            }
+        } catch (_: Exception) { false }
+        return matches to false
+    }
+
+    private fun upgradeLegacyPasscode(
+        prefs: android.content.SharedPreferences,
+        key: String,
+        input: String
+    ) {
+        prefs.edit().putString(key, encodePasscodeHash(input)).commit()
     }
 
     private fun derivePasscode(passcode: String, salt: ByteArray, iterations: Int): ByteArray {
@@ -228,17 +313,18 @@ object SecurityCrypto {
         return store.getKey(KEYSTORE_ALIAS, null) as? SecretKey
     }
 
-    private fun hasExistingEncryptedVaultData(context: Context): Boolean {
+    private fun hasExistingEncryptedVaultData(context: Context, mode: VaultMode): Boolean {
+        val prefix = vaultStoragePrefix(mode)
         val filesDir = context.filesDir
         val fixedFiles = listOf(
-            "vault_index.enc",
-            "vault_index.enc.bak",
-            "vault_secret_notes.enc",
-            "vault_secret_notes.enc.bak"
+            "${prefix}vault_index.enc",
+            "${prefix}vault_index.enc.bak",
+            "${prefix}vault_secret_notes.enc",
+            "${prefix}vault_secret_notes.enc.bak"
         )
         if (fixedFiles.any { File(filesDir, it).exists() }) return true
         return filesDir.listFiles()?.any { file ->
-            file.name.startsWith("vault_folders_") &&
+            file.name.startsWith("${prefix}vault_folders_") &&
                 (file.name.endsWith(".enc") || file.name.endsWith(".enc.bak"))
         } == true
     }
@@ -283,51 +369,81 @@ object SecurityCrypto {
     }
 
     @Synchronized
-    private fun ensureAesKey(context: Context): SecretKey {
-        synchronized(sessionLock) {
+    private fun ensureAesKey(context: Context, mode: VaultMode? = null): SecretKey {
+        val targetMode = synchronized(sessionLock) {
             if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
+            val resolved = mode ?: activeVaultMode
+            check(resolved == activeVaultMode) { "Vault session mode changed" }
             cachedAesKey?.let { return it }
+            resolved
         }
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (targetMode == VaultMode.DECOY) {
+            val wrappedValue = prefs.getString(KEY_DECOY_AES_WRAPPED, null)
+            if (wrappedValue != null) {
+                val master = getExistingKeystoreKey()
+                    ?: throw IllegalStateException("Vault master key is missing; refusing to generate a replacement for existing encrypted data")
+                val unwrapped = unwrapDataKey(master, wrappedValue)
+                synchronized(sessionLock) {
+                    if (!vaultSessionUnlocked || activeVaultMode != VaultMode.DECOY) {
+                        throw VaultSessionLockedException("Vault session was locked during key access")
+                    }
+                    cachedAesKey = unwrapped
+                }
+                return unwrapped
+            }
+            check(!hasExistingEncryptedVaultData(context, VaultMode.DECOY)) {
+                "Vault encryption key is missing; refusing to generate a replacement for existing encrypted data"
+            }
+            val raw = ByteArray(32).also { SecureRandom().nextBytes(it) }
+            try {
+                val wrapped = wrapDataKey(getOrCreateKeystoreKey(), raw)
+                check(prefs.edit().putString(KEY_DECOY_AES_WRAPPED, wrapped).commit()) {
+                    "Unable to save encryption key"
+                }
+                val secretKey = SecretKeySpec(raw, "AES")
+                synchronized(sessionLock) {
+                    if (!vaultSessionUnlocked || activeVaultMode != VaultMode.DECOY) {
+                        throw VaultSessionLockedException("Vault session was locked during key creation")
+                    }
+                    cachedAesKey = secretKey
+                }
+                return secretKey
+            } finally {
+                raw.fill(0)
+            }
+        }
+
         prefs.getString(KEY_AES_WRAPPED, null)?.let { wrappedValue ->
-            // Never replace a wrapped key automatically. If the Android Keystore key
-            // is unavailable or the wrapped value is damaged, fail closed so existing
-            // encrypted data is not silently made inaccessible by a new data key.
             val master = getExistingKeystoreKey()
-                ?: throw IllegalStateException(
-                    "Vault master key is missing; refusing to generate a replacement for existing encrypted data"
-                )
+                ?: throw IllegalStateException("Vault master key is missing; refusing to generate a replacement for existing encrypted data")
             val unwrapped = unwrapDataKey(master, wrappedValue)
             synchronized(sessionLock) {
-                if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session was locked during key access")
+                if (!vaultSessionUnlocked || activeVaultMode != VaultMode.PRIMARY) throw VaultSessionLockedException("Vault session was locked during key access")
                 cachedAesKey = unwrapped
             }
             return unwrapped
         }
-
         val legacy = prefs.getString(KEY_AES_RAW, null)
         val raw = if (legacy != null) {
-            // A legacy key's presence means it may protect existing user data.
-            // Reject malformed values without generating a replacement or deleting it.
             require(legacy.matches(Regex("[0-9a-fA-F]{64}"))) {
                 "Legacy vault key is invalid; refusing to replace the existing key"
             }
             legacy.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         } else {
-            check(!hasExistingEncryptedVaultData(context)) {
+            check(!hasExistingEncryptedVaultData(context, VaultMode.PRIMARY)) {
                 "Vault encryption key is missing; refusing to generate a replacement for existing encrypted data"
             }
             ByteArray(32).also { SecureRandom().nextBytes(it) }
         }
         try {
-            val master = getOrCreateKeystoreKey()
-            val wrapped = wrapDataKey(master, raw)
+            val wrapped = wrapDataKey(getOrCreateKeystoreKey(), raw)
             check(prefs.edit().putString(KEY_AES_WRAPPED, wrapped).remove(KEY_AES_RAW).commit()) {
                 "Unable to migrate vault key safely"
             }
             val secretKey = SecretKeySpec(raw, "AES")
             synchronized(sessionLock) {
-                if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session was locked during key creation")
+                if (!vaultSessionUnlocked || activeVaultMode != VaultMode.PRIMARY) throw VaultSessionLockedException("Vault session was locked during key creation")
                 cachedAesKey = secretKey
             }
             return secretKey
@@ -375,7 +491,8 @@ object SecurityCrypto {
         uri: Uri,
         mediaType: VaultMediaType,
         subFolder: String,
-        transferPrefix: String? = null
+        transferPrefix: String? = null,
+        mode: VaultMode = getActiveVaultMode()
     ): VaultFileItem? {
         return try {
             val resolver = context.contentResolver
@@ -406,7 +523,7 @@ object SecurityCrypto {
                 }
             }
             val filename = (transferPrefix ?: "") + UUID.randomUUID().toString() + "." + extension
-            val dir = StorageRepository.getVaultBlobDir(context)
+            val dir = StorageRepository.getVaultBlobDir(context, mode)
             check(dir.exists() || dir.mkdirs()) { "Unable to create vault storage" }
             val target = File(dir, filename)
             val temp = File(dir, "$filename.tmp")
@@ -468,11 +585,11 @@ object SecurityCrypto {
         }
 
     fun decryptFileToOutputStream(context: Context, item: VaultFileItem, output: java.io.OutputStream) {
-        val sessionToken = synchronized(sessionLock) {
+        val (sessionToken, mode) = synchronized(sessionLock) {
             if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
-            sessionGeneration
+            sessionGeneration to activeVaultMode
         }
-        val encryptedFile = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)
+        val encryptedFile = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName, mode)
             ?: throw IllegalArgumentException("Unsafe vault blob filename")
         require(encryptedFile.isFile) { "Vault file is missing" }
 
@@ -507,7 +624,7 @@ object SecurityCrypto {
             }
 
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, ensureAesKey(context), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, ensureAesKey(context, mode), GCMParameterSpec(128, iv))
             val buffer = ByteArray(64 * 1024)
             while (true) {
                 val count = input.read(buffer)
@@ -540,9 +657,10 @@ object SecurityCrypto {
         context: Context,
         item: VaultFileItem,
         output: java.io.OutputStream,
-        key: SecretKey
+        key: SecretKey,
+        mode: VaultMode = VaultMode.PRIMARY
     ) {
-        val source = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)
+        val source = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName, mode)
             ?: throw IllegalArgumentException("Unsafe vault blob filename")
         require(source.isFile) { "Vault file is missing" }
         FileInputStream(source).use { input ->
@@ -578,11 +696,11 @@ object SecurityCrypto {
 
     fun decryptFileToTempCache(context: Context, item: VaultFileItem): File? {
         return try {
-            val sessionToken = synchronized(sessionLock) {
+            val (sessionToken, mode) = synchronized(sessionLock) {
                 if (!vaultSessionUnlocked) throw VaultSessionLockedException("Vault session is locked")
-                sessionGeneration
+                sessionGeneration to activeVaultMode
             }
-            val source = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)
+            val source = StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName, mode)
                 ?: throw IllegalArgumentException("Unsafe vault blob filename")
             if (!source.isFile) return null
             // New files are already stored as ordinary files inside app-private storage.
@@ -602,7 +720,7 @@ object SecurityCrypto {
                     val iv = ByteArray(12)
                     java.io.DataInputStream(encryptedInput).readFully(iv)
                     val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-                    cipher.init(Cipher.DECRYPT_MODE, ensureAesKey(context), GCMParameterSpec(128, iv))
+                    cipher.init(Cipher.DECRYPT_MODE, ensureAesKey(context, mode), GCMParameterSpec(128, iv))
                     FileOutputStream(tempDest).use { output ->
                         val buffer = ByteArray(64 * 1024)
                         while (true) {
@@ -685,6 +803,7 @@ object SecurityCrypto {
         val tombstone = synchronized(sessionLock) {
             // Keep transferKeys: they authorize only transfers started before locking.
             vaultSessionUnlocked = false
+            activeVaultMode = VaultMode.PRIMARY
             sessionGeneration++
             cachedAesKey = null
             tombstonePreviewDirectoryLocked(context)

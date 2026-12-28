@@ -376,6 +376,10 @@ private fun VaultSettingsDialog(
     activity: ComponentActivity,
     vaultFiles: List<VaultFileItem>,
     secretNotes: List<NoteItem>,
+    isDecoyMode: Boolean,
+    isDecoyConfigured: Boolean,
+    onOpenSetupDecoy: () -> Unit,
+    onOpenDisableDecoy: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
@@ -561,6 +565,43 @@ private fun VaultSettingsDialog(
                     }
                 }
 
+
+                if (!isDecoyMode) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(AppLanguage.text(context, "Decoy vault", "خزنة التمويه"), color = AmoledPalette.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        Text(AppLanguage.text(context, "Enter a secondary passcode in search to open an isolated decoy vault.", "أدخل رمزًا بديلًا في شريط البحث لفتح خزنة تمويه منفصلة ومعزولة."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
+                        Column(
+                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(AmoledPalette.CardElevated)
+                                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp)).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Shield, contentDescription = null, tint = if (isDecoyConfigured) AmoledPalette.Accent else AmoledPalette.TextSecondary, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(9.dp))
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Decoy passcode active" else "Not configured", if (isDecoyConfigured) "رمز التمويه مفعّل" else "غير مفعّلة"), color = AmoledPalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Hidden automatically when unlocked in decoy mode." else "Create a separate empty space with its own passcode.", if (isDecoyConfigured) "تختفي الإعدادات تلقائيًا عند الدخول برمز التمويه." else "أنشئ مساحة منفصلة برمز مرور خاص بها."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
+                                }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Button(
+                                    onClick = onOpenSetupDecoy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
+                                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
+                                ) {
+                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Change decoy passcode" else "Set up decoy vault", if (isDecoyConfigured) "تغيير رمز التمويه" else "إعداد خزنة التمويه"), fontSize = 12.sp)
+                                }
+                                if (isDecoyConfigured) {
+                                    OutlinedButton(
+                                        onClick = onOpenDisableDecoy, shape = RoundedCornerShape(50),
+                                        border = BorderStroke(1.dp, AmoledPalette.Danger.copy(alpha = 0.45f)),
+                                        colors = ButtonDefaults.outlinedButtonColors(containerColor = AmoledPalette.DangerMuted, contentColor = AmoledPalette.Danger)
+                                    ) { Text(AppLanguage.text(context, "Disable", "تعطيل"), fontSize = 12.sp) }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         AppLanguage.text(context, "Storage breakdown", "تفاصيل المساحة"),
@@ -665,9 +706,11 @@ fun SecretVaultScreen(
     activity: ComponentActivity,
     printContext: Context,
     onExitVault: () -> Unit,
-    onPickerStateChange: (Boolean) -> Unit
+    onPickerStateChange: (Boolean) -> Unit,
+    vaultMode: VaultMode = SecurityCrypto.getActiveVaultMode()
 ) {
     val context = LocalContext.current
+    val isDecoyMode = vaultMode == VaultMode.DECOY
     val scope = rememberCoroutineScope()
     val currentLanguage = AppLanguage.getLanguage(context)
     val dateFormatter = remember(currentLanguage) { SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.forLanguageTag(currentLanguage)) }
@@ -676,7 +719,10 @@ fun SecretVaultScreen(
     var vaultFiles by remember { mutableStateOf<MutableList<VaultFileItem>>(mutableListOf()) }
     var secretNotes by remember { mutableStateOf<MutableList<NoteItem>>(mutableListOf()) }
     var isLoadingVault by remember { mutableStateOf(true) }
-    var hasVaultReadError by remember { mutableStateOf(StorageRepository.hasVaultStorageReadError()) }
+    var hasVaultReadError by remember(vaultMode) { mutableStateOf(StorageRepository.hasVaultStorageReadError(vaultMode)) }
+    var isDecoyConfigured by remember(vaultMode) { mutableStateOf(!isDecoyMode && SecurityCrypto.isDecoyPasscodeConfigured(context)) }
+    var showSetDecoyDialog by remember { mutableStateOf(false) }
+    var showDisableDecoyDialog by remember { mutableStateOf(false) }
     val vaultFilesMutex = remember { Mutex() }
     val secretNotesMutex = remember { Mutex() }
     val snackbarHostState = remember { SnackbarHostState() }
@@ -684,6 +730,7 @@ fun SecretVaultScreen(
     var sortOption by remember { mutableStateOf(SortOption.DATE_DESC) }
     val vaultViewPrefs = remember { context.getSharedPreferences("vault_view_preferences", Context.MODE_PRIVATE) }
     val restoreLocationPrefs = remember { context.getSharedPreferences("vault_restore_preferences", Context.MODE_PRIVATE) }
+    val restoreTreeUriKey = if (isDecoyMode) "decoy_restore_tree_uri" else "last_restore_tree_uri"
     var isGridView by remember { mutableStateOf(vaultViewPrefs.getBoolean("grid_view", false)) }
     var currentSubFolder by remember { mutableStateOf("General") }
     var showSecretTrash by remember { mutableStateOf(false) }
@@ -726,12 +773,26 @@ fun SecretVaultScreen(
             else -> {
                 isUpdatingPasscode = true
                 scope.launch {
-                    val ok = withContext(Dispatchers.IO) { runCatching { SecurityCrypto.changePasscode(context, cleanCurrent, cleanNew) }.getOrDefault(false) }
+                    val result = withContext(Dispatchers.IO) {
+                        runCatching { SecurityCrypto.changeActiveSessionPasscode(context, cleanCurrent, cleanNew) }
+                            .getOrDefault(PasscodeUpdateResult.FAILED)
+                    }
                     isUpdatingPasscode = false
-                    if (ok) {
-                        resetChangePasscodeDialog()
-                        Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                    } else Toast.makeText(context, AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح."), Toast.LENGTH_LONG).show()
+                    when (result) {
+                        PasscodeUpdateResult.SUCCESS -> {
+                            resetChangePasscodeDialog()
+                            Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                        }
+                        PasscodeUpdateResult.WRONG_CURRENT ->
+                            Toast.makeText(context, AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح."), Toast.LENGTH_LONG).show()
+                        PasscodeUpdateResult.COLLIDES_WITH_OTHER -> {
+                            val message = if (!isDecoyMode) AppLanguage.text(context, "New passcode cannot match the decoy passcode.", "لا يمكن أن يتطابق رمز المرور الجديد مع رمز خزنة التمويه.")
+                                else AppLanguage.text(context, "Please choose a different passcode.", "يرجى اختيار رمز مرور مختلف.")
+                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                        }
+                        PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
+                            Toast.makeText(context, AppLanguage.text(context, "Could not update passcode.", "تعذّر تحديث رمز المرور."), Toast.LENGTH_LONG).show()
+                    }
                 }
             }
         }
@@ -739,23 +800,23 @@ fun SecretVaultScreen(
 
     var savedSubFolders by remember { mutableStateOf(mutableListOf("General")) }
     suspend fun reloadVaultData(type: VaultMediaType) {
-        vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context) } }
-        secretNotesMutex.withLock { secretNotes = withContext(Dispatchers.IO) { StorageRepository.loadSecretNotes(context) } }
-        savedSubFolders = withContext(Dispatchers.IO) { StorageRepository.loadVaultFolders(context, type) }
-        hasVaultReadError = StorageRepository.hasVaultStorageReadError()
+        vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }
+        secretNotesMutex.withLock { secretNotes = withContext(Dispatchers.IO) { StorageRepository.loadSecretNotes(context, vaultMode) } }
+        savedSubFolders = withContext(Dispatchers.IO) { StorageRepository.loadVaultFolders(context, type, vaultMode) }
+        hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
         isLoadingVault = false
     }
     suspend fun saveVaultFilesMutation(change: (List<VaultFileItem>) -> List<VaultFileItem>): Boolean = vaultFilesMutex.withLock {
         val updated = change(vaultFiles.toList()).toMutableList()
-        val ok = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated) }
-        hasVaultReadError = StorageRepository.hasVaultStorageReadError()
+        val ok = withContext(Dispatchers.IO) { StorageRepository.saveVaultFiles(context, updated, vaultMode) }
+        hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
         if (ok) vaultFiles = updated
         ok
     }
     suspend fun saveSecretNotesMutation(change: (List<NoteItem>) -> List<NoteItem>): Boolean = secretNotesMutex.withLock {
         val updated = change(secretNotes.toList()).toMutableList()
-        val ok = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated) }
-        hasVaultReadError = StorageRepository.hasVaultStorageReadError()
+        val ok = withContext(Dispatchers.IO) { StorageRepository.saveSecretNotes(context, updated, vaultMode) }
+        hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
         if (ok) secretNotes = updated
         ok
     }
@@ -790,8 +851,8 @@ fun SecretVaultScreen(
                         runCatching { VaultTransferManager.recoverPending(context) }
                     }
                     if (!SecurityCrypto.isVaultSessionUnlocked()) return@launch
-                    vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context) } }
-                    hasVaultReadError = StorageRepository.hasVaultStorageReadError()
+                    vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }
+                    hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
                     isBusy = false
                     busyMessage = ""
                     selectedIds.clear()
@@ -821,7 +882,7 @@ fun SecretVaultScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val active = SecurityCrypto.hasActiveTransfers()
-                if (isBusy && !active) { isBusy = false; busyMessage = ""; if (SecurityCrypto.isVaultSessionUnlocked()) scope.launch { vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context) } }; hasVaultReadError = StorageRepository.hasVaultStorageReadError() } }
+                if (isBusy && !active) { isBusy = false; busyMessage = ""; if (SecurityCrypto.isVaultSessionUnlocked()) scope.launch { vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }; hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode) } }
                 else if (!isBusy && active) { isBusy = true; busyMessage = AppLanguage.text(context, "Background transfer in progress...", "جارٍ تنفيذ عملية النقل في الخلفية...") }
             }
         }
@@ -837,7 +898,7 @@ fun SecretVaultScreen(
                 1 -> VaultMediaType.VIDEO
                 else -> VaultMediaType.DOCUMENT
             }
-            savedSubFolders = withContext(Dispatchers.IO) { StorageRepository.loadVaultFolders(context, folderType) }
+            savedSubFolders = withContext(Dispatchers.IO) { StorageRepository.loadVaultFolders(context, folderType, vaultMode) }
             currentSubFolder = "General"
         }
     }
@@ -932,13 +993,13 @@ fun SecretVaultScreen(
                 false
             }
             if (persisted) {
-                val previousUri = restoreLocationPrefs.getString("last_restore_tree_uri", null)
+                val previousUri = restoreLocationPrefs.getString(restoreTreeUriKey, null)
                 if (!previousUri.isNullOrBlank() && previousUri != treeUri.toString()) {
                     try {
                         context.contentResolver.releasePersistableUriPermission(Uri.parse(previousUri), grantFlags)
                     } catch (_: Exception) {}
                 }
-                restoreLocationPrefs.edit().putString("last_restore_tree_uri", treeUri.toString()).apply()
+                restoreLocationPrefs.edit().putString(restoreTreeUriKey, treeUri.toString()).apply()
                 isBusy = true
                 busyMessage = AppLanguage.text(
                     context,
@@ -1019,7 +1080,7 @@ fun SecretVaultScreen(
         scope.launch {
             val saved = saveVaultFilesMutation { list -> list.filterNot { it.id == item.id } }
             if (!saved) { Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show(); return@launch }
-            val deleted = withContext(Dispatchers.IO) { deleteSafeVaultBlob(context, item.encryptedFileName) }
+            val deleted = withContext(Dispatchers.IO) { deleteSafeVaultBlob(context, item.encryptedFileName, vaultMode) }
             if (!deleted) {
                 CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for 1 item")
                 Toast.makeText(context, AppLanguage.text(context, "File was removed from the vault index but could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذفه فعليًا."), Toast.LENGTH_LONG).show()
@@ -1505,7 +1566,7 @@ Box {
                                                     return@launch
                                                 }
                                                 val updatedFolders = savedSubFolders.filterNot { it.equals(folder, ignoreCase = true) }
-                                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders) }
+                                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
                                                 if (saved) {
                                                     if (currentTab in 0..2 && currentMediaType == targetMediaType) {
                                                         savedSubFolders = updatedFolders.toMutableList()
@@ -1899,7 +1960,7 @@ Box {
                         val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.id in targetIds } }
                         if (saved) {
                             selectedIds.removeAll(targetIds)
-                            val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName) } }
+                            val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
                             if (failures > 0) {
                                 CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
                                 Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
@@ -2105,7 +2166,7 @@ Box {
                         val updatedFiles = vaultFiles.map { if (it.mediaType == currentMediaType && it.subFolder == folderBeingRenamed) it.copy(subFolder = newName) else it }.toMutableList()
                         val updatedFolders = savedSubFolders.map { if (it == folderBeingRenamed) newName else it }
                         scope.launch {
-                            val foldersSaved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders) }
+                            val foldersSaved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
                             if (foldersSaved) {
                                 val filesSaved = saveVaultFilesMutation { latest -> latest.map { if (it.mediaType == targetMediaType && it.subFolder == folderBeingRenamed) it.copy(subFolder = newName) else it } }
                                 if (filesSaved) {
@@ -2113,7 +2174,7 @@ Box {
                                     Toast.makeText(context, AppLanguage.text(context, "Folder renamed.", "تمت إعادة تسمية المجلد."), Toast.LENGTH_SHORT).show()
                                     showRenameFolderDialog = false
                                 } else {
-                                    val rollbackOk = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, savedSubFolders) }
+                                    val rollbackOk = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, savedSubFolders, vaultMode) }
                                     Toast.makeText(context, if (rollbackOk) AppLanguage.text(context, "Could not rename folder. Files were kept unchanged.", "تعذّرت إعادة تسمية المجلد. لم يتم تغيير الملفات.") else AppLanguage.text(context, "Folder list could not be fully rolled back. Your files remain in their original folder.", "تعذّر التراجع عن قائمة المجلدات بالكامل. ما زالت ملفاتك في مجلدها الأصلي."), Toast.LENGTH_LONG).show()
                                 }
                             } else Toast.makeText(context, AppLanguage.text(context, "Could not rename folder safely.", "تعذّرت إعادة تسمية المجلد بأمان."), Toast.LENGTH_LONG).show()
@@ -2163,7 +2224,7 @@ Box {
                         } else {
                             val updatedFolders = (savedSubFolders + name).distinct()
                             scope.launch {
-                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders) }
+                                val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
                                 if (saved) { if (currentTab in 0..2 && currentMediaType == targetMediaType) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }; showNewFolderDialog = false }
                                 else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
                             }
@@ -2226,10 +2287,27 @@ Box {
             activity = activity,
             vaultFiles = vaultFiles,
             secretNotes = secretNotes,
+            isDecoyMode = isDecoyMode,
+            isDecoyConfigured = isDecoyConfigured,
+            onOpenSetupDecoy = { showVaultSettingsDialog = false; showSetDecoyDialog = true },
+            onOpenDisableDecoy = { showVaultSettingsDialog = false; showDisableDecoyDialog = true },
             onDismiss = { showVaultSettingsDialog = false }
         )
     }
 
+    if (!isDecoyMode && showSetDecoyDialog) {
+        SetDecoyPasscodeDialog(
+            isUpdatingExisting = isDecoyConfigured,
+            onDismiss = { showSetDecoyDialog = false },
+            onSaved = { isDecoyConfigured = SecurityCrypto.isDecoyPasscodeConfigured(context); showSetDecoyDialog = false }
+        )
+    }
+    if (!isDecoyMode && showDisableDecoyDialog) {
+        DisableDecoyVaultDialog(
+            onDismiss = { showDisableDecoyDialog = false },
+            onDisabled = { isDecoyConfigured = SecurityCrypto.isDecoyPasscodeConfigured(context); showDisableDecoyDialog = false }
+        )
+    }
     if (showEmptyTrashDialog) {
         AlertDialog(
             onDismissRequest = { showEmptyTrashDialog = false },
@@ -2254,7 +2332,7 @@ Box {
                             scope.launch {
                                 val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.isTrashed } }
                                 if (saved) {
-                                    val cleanupFailures = withContext(Dispatchers.IO) { trashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName) } }
+                                    val cleanupFailures = withContext(Dispatchers.IO) { trashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
                                     if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
                                     else {
                                         CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
@@ -2605,8 +2683,199 @@ private object VaultThumbnailCache {
     fun clear() { cache.evictAll(); durationCache.clear() }
 }
 
-private fun deleteSafeVaultBlob(context: Context, encryptedFileName: String): Boolean {
-    val blob = StorageRepository.resolveSafeBlobFile(context, encryptedFileName) ?: return false
+
+@Composable
+private fun SetDecoyPasscodeDialog(isUpdatingExisting: Boolean, onDismiss: () -> Unit, onSaved: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    val decoyFocus = remember { FocusRequester() }
+    val confirmFocus = remember { FocusRequester() }
+    var primary by remember { mutableStateOf("") }
+    var decoy by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf("") }
+    var showPrimary by remember { mutableStateOf(false) }
+    var showDecoy by remember { mutableStateOf(false) }
+    var showConfirm by remember { mutableStateOf(false) }
+    var saving by remember { mutableStateOf(false) }
+
+    fun dismissAndClear() {
+        if (saving) return
+        primary = ""; decoy = ""; confirm = ""
+        showPrimary = false; showDecoy = false; showConfirm = false
+        onDismiss()
+    }
+    AlertDialog(
+        onDismissRequest = { dismissAndClear() },
+        shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, if (isUpdatingExisting) "Change decoy passcode" else "Set up decoy vault", if (isUpdatingExisting) "تغيير رمز التمويه" else "إعداد خزنة التمويه"), color = AmoledPalette.TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = primary, onValueChange = { primary = it }, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp), singleLine = true,
+                    label = { Text(AppLanguage.text(context, "Primary passcode", "رمز المرور الرئيسي")) },
+                    visualTransformation = if (showPrimary) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { decoyFocus.requestFocus() }),
+                    trailingIcon = { IconButton(onClick = { showPrimary = !showPrimary }) { Icon(if (showPrimary) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
+                    colors = amoledOutlinedTextFieldColors()
+                )
+                OutlinedTextField(
+                    value = decoy, onValueChange = { decoy = it }, modifier = Modifier.fillMaxWidth().focusRequester(decoyFocus),
+                    shape = RoundedCornerShape(14.dp), singleLine = true,
+                    label = { Text(AppLanguage.text(context, "Decoy passcode", "رمز خزنة التمويه")) },
+                    visualTransformation = if (showDecoy) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
+                    keyboardActions = KeyboardActions(onNext = { confirmFocus.requestFocus() }),
+                    trailingIcon = { IconButton(onClick = { showDecoy = !showDecoy }) { Icon(if (showDecoy) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
+                    colors = amoledOutlinedTextFieldColors()
+                )
+                OutlinedTextField(
+                    value = confirm, onValueChange = { confirm = it }, modifier = Modifier.fillMaxWidth().focusRequester(confirmFocus),
+                    shape = RoundedCornerShape(14.dp), singleLine = true,
+                    label = { Text(AppLanguage.text(context, "Confirm decoy passcode", "تأكيد رمز التمويه")) },
+                    visualTransformation = if (showConfirm) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                    trailingIcon = { IconButton(onClick = { showConfirm = !showConfirm }) { Icon(if (showConfirm) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
+                    colors = amoledOutlinedTextFieldColors()
+                )
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cleanPrimary = primary.trim()
+                    val cleanDecoy = decoy.trim()
+                    when {
+                        cleanPrimary.isBlank() || cleanDecoy.isBlank() || confirm.isBlank() ->
+                            Toast.makeText(context, AppLanguage.text(context, "Please fill in all fields.", "يرجى ملء جميع الحقول."), Toast.LENGTH_SHORT).show()
+                        cleanDecoy != confirm.trim() ->
+                            Toast.makeText(context, AppLanguage.text(context, "Decoy passcodes do not match.", "رمزا التمويه غير متطابقين."), Toast.LENGTH_SHORT).show()
+                        else -> {
+                            saving = true
+                            scope.launch {
+                                val result = withContext(Dispatchers.IO) {
+                                    runCatching { SecurityCrypto.setOrUpdateDecoyPasscode(context, cleanPrimary, cleanDecoy) }.getOrDefault(PasscodeUpdateResult.FAILED)
+                                }
+                                saving = false
+                                when (result) {
+                                    PasscodeUpdateResult.SUCCESS -> {
+                                        Toast.makeText(context, AppLanguage.text(context, "Decoy passcode saved ✅", "تم حفظ رمز التمويه بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                                        primary = ""; decoy = ""; confirm = ""
+                                        onSaved()
+                                    }
+                                    PasscodeUpdateResult.WRONG_CURRENT ->
+                                        Toast.makeText(context, AppLanguage.text(context, "Primary passcode is incorrect.", "رمز المرور الرئيسي غير صحيح."), Toast.LENGTH_LONG).show()
+                                    PasscodeUpdateResult.COLLIDES_WITH_OTHER ->
+                                        Toast.makeText(context, AppLanguage.text(context, "Decoy passcode must differ from the primary passcode.", "يجب أن يختلف رمز التمويه عن رمز المرور الرئيسي."), Toast.LENGTH_LONG).show()
+                                    PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
+                                        Toast.makeText(context, AppLanguage.text(context, "Could not save decoy passcode.", "تعذّر حفظ رمز التمويه."), Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        }
+                    }
+                },
+                enabled = !saving, shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent, disabledContainerColor = AmoledPalette.AccentMuted, disabledContentColor = AmoledPalette.Accent)
+            ) {
+                if (saving) { CircularProgressIndicator(Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
+                Text(AppLanguage.text(context, "Save", "حفظ"), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = { TextButton(onClick = { dismissAndClear() }, enabled = !saving) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+    )
+}
+
+@Composable
+private fun DisableDecoyVaultDialog(onDismiss: () -> Unit, onDisabled: () -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val focusManager = LocalFocusManager.current
+    var primary by remember { mutableStateOf("") }
+    var showPass by remember { mutableStateOf(false) }
+    var wipeDecoyData by remember { mutableStateOf(false) }
+    var disabling by remember { mutableStateOf(false) }
+
+    fun dismissAndClear() {
+        if (disabling) return
+        primary = ""; showPass = false; wipeDecoyData = false
+        onDismiss()
+    }
+    AlertDialog(
+        onDismissRequest = { dismissAndClear() },
+        shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, "Disable decoy vault", "تعطيل خزنة التمويه"), color = AmoledPalette.TextPrimary) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    value = primary, onValueChange = { primary = it }, modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp), singleLine = true,
+                    label = { Text(AppLanguage.text(context, "Primary passcode", "رمز المرور الرئيسي")) },
+                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
+                    trailingIcon = { IconButton(onClick = { showPass = !showPass }) { Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
+                    colors = amoledOutlinedTextFieldColors()
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !disabling) { wipeDecoyData = !wipeDecoyData }.padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = wipeDecoyData, onCheckedChange = { wipeDecoyData = it }, enabled = !disabling,
+                        colors = CheckboxDefaults.colors(checkedColor = AmoledPalette.Danger, checkmarkColor = AmoledPalette.OnAccent, uncheckedColor = AmoledPalette.TextSecondary)
+                    )
+                    Text(AppLanguage.text(context, "Also permanently erase all files and notes in the decoy vault", "مسح جميع الملفات والملاحظات المحفوظة في خزنة التمويه نهائيًا أيضًا"), color = AmoledPalette.TextSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val cleanPrimary = primary.trim()
+                    if (cleanPrimary.isBlank()) {
+                        Toast.makeText(context, AppLanguage.text(context, "Please enter the primary passcode.", "يرجى إدخال رمز المرور الرئيسي."), Toast.LENGTH_SHORT).show()
+                    } else {
+                        disabling = true
+                        scope.launch {
+                            val result = withContext(Dispatchers.IO) {
+                                runCatching { SecurityCrypto.disableDecoyVault(context, cleanPrimary, wipeDecoyData) }.getOrDefault(PasscodeUpdateResult.FAILED)
+                            }
+                            disabling = false
+                            when (result) {
+                                PasscodeUpdateResult.SUCCESS -> {
+                                    Toast.makeText(context, if (wipeDecoyData) AppLanguage.text(context, "Decoy vault disabled and erased ✅", "تم تعطيل خزنة التمويه ومسح بياناتها ✅") else AppLanguage.text(context, "Decoy passcode disabled ✅", "تم تعطيل رمز التمويه ✅"), Toast.LENGTH_SHORT).show()
+                                    primary = ""
+                                    onDisabled()
+                                }
+                                PasscodeUpdateResult.WRONG_CURRENT ->
+                                    Toast.makeText(context, AppLanguage.text(context, "Primary passcode is incorrect.", "رمز المرور الرئيسي غير صحيح."), Toast.LENGTH_LONG).show()
+                                else ->
+                                    Toast.makeText(context, AppLanguage.text(context, "Unable to disable decoy vault right now.", "تعذّر تعطيل خزنة التمويه الآن."), Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }
+                },
+                enabled = !disabling, shape = RoundedCornerShape(50),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (wipeDecoyData) AmoledPalette.Danger else AmoledPalette.Accent,
+                    contentColor = AmoledPalette.OnAccent,
+                    disabledContainerColor = AmoledPalette.AccentMuted,
+                    disabledContentColor = AmoledPalette.Accent
+                )
+            ) {
+                if (disabling) { CircularProgressIndicator(Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
+                Text(AppLanguage.text(context, "Disable", "تعطيل"), fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = { TextButton(onClick = { dismissAndClear() }, enabled = !disabling) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+    )
+}
+
+private fun deleteSafeVaultBlob(context: Context, encryptedFileName: String, mode: VaultMode = SecurityCrypto.getActiveVaultMode()): Boolean {
+    val blob = StorageRepository.resolveSafeBlobFile(context, encryptedFileName, mode) ?: return false
     return !blob.exists() || blob.delete() || !blob.exists()
 }
 
