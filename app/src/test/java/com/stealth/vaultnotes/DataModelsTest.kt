@@ -371,4 +371,33 @@ class DataModelsTest {
         ).forEach { sensitive -> assertFalse("Leaked $sensitive", redacted.contains(sensitive)) }
     }
 
+
+    @Test
+    fun vaultStorageNames_areDisjointByMode() {
+        assertEquals("", vaultStoragePrefix(VaultMode.PRIMARY))
+        assertEquals("decoy_", vaultStoragePrefix(VaultMode.DECOY))
+        assertEquals("vault_blobs", vaultBlobDirName(VaultMode.PRIMARY))
+        assertEquals("decoy_vault_blobs", vaultBlobDirName(VaultMode.DECOY))
+        assertFalse(vaultBlobDirName(VaultMode.PRIMARY) == vaultBlobDirName(VaultMode.DECOY))
+    }
+
+    @Test
+    fun vaultTransferJournal_gsonPreservesDecoyFlagAndDefaultsLegacyJournalToPrimary() {
+        val gson = Gson()
+        val journal = VaultTransferJournal(
+            id = "decoy-transfer",
+            operation = "IMPORT",
+            createdAt = 123L,
+            isDecoy = true
+        )
+        val restored = gson.fromJson(gson.toJson(journal), VaultTransferJournal::class.java)
+        assertTrue(restored.isDecoy)
+
+        val legacy = gson.fromJson(
+            """{"id":"legacy-transfer","operation":"EXPORT","createdAt":456}""",
+            VaultTransferJournal::class.java
+        )
+        assertFalse(legacy.isDecoy)
+    }
+
 }
