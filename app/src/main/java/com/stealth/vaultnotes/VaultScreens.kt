@@ -134,6 +134,15 @@ private fun formatVaultFileSize(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
+private fun splitFileNameAndExtension(originalName: String): Pair<String, String> {
+    val lastDot = originalName.lastIndexOf('.')
+    if (lastDot > 0 && lastDot < originalName.lastIndex) {
+        val ext = originalName.substring(lastDot)
+        if (ext.length in 2..11 && ext.drop(1).all { it.isLetterOrDigit() }) return originalName.substring(0, lastDot) to ext
+    }
+    return originalName to ""
+}
+
 @Composable
 private fun amoledOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = AmoledPalette.CardElevated, unfocusedContainerColor = AmoledPalette.CardElevated,
@@ -276,6 +285,92 @@ private fun AmoledVaultBottomDock(
     }
 }
 
+
+@Composable
+private fun VaultRenameFileDialog(item: VaultFileItem, onDismiss: () -> Unit, onRename: (String) -> Unit) {
+    val context = LocalContext.current
+    var value by remember(item.id) { mutableStateOf(splitFileNameAndExtension(item.originalName).first) }
+    val extension = remember(item.originalName) { splitFileNameAndExtension(item.originalName).second }
+    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), color = AmoledPalette.TextPrimary) },
+        text = { OutlinedTextField(value = value, onValueChange = { value = it }, singleLine = true,
+            suffix = { if (extension.isNotEmpty()) Text(extension, color = AmoledPalette.TextMuted) },
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), colors = amoledOutlinedTextFieldColors()) },
+        confirmButton = { TextButton(onClick = {
+            val clean = value.trim()
+            val invalid = clean.isBlank() || clean.length > 80 || clean == "." || clean == ".." ||
+                clean.any { it in charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\u0000') }
+            if (invalid) Toast.makeText(context, AppLanguage.text(context, "Invalid file name.", "اسم الملف غير صالح."), Toast.LENGTH_SHORT).show()
+            else if (clean == splitFileNameAndExtension(item.originalName).first) onDismiss()
+            else onRename(clean + extension)
+        }) { Text(AppLanguage.text(context, "Save", "حفظ"), color = AmoledPalette.Accent) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء")) } })
+}
+
+@Composable
+private fun VaultFileInfoDialog(item: VaultFileItem, dateFormatter: SimpleDateFormat, extraDetails: List<Pair<String, String>>, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val media = when (item.mediaType) {
+        VaultMediaType.PHOTO -> AppLanguage.text(context, "Photo", "صورة")
+        VaultMediaType.VIDEO -> AppLanguage.text(context, "Video", "فيديو")
+        VaultMediaType.DOCUMENT -> AppLanguage.text(context, "Document", "مستند")
+    }
+    val rows = buildList {
+        add(AppLanguage.text(context, "File name", "اسم الملف") to item.originalName)
+        add(AppLanguage.text(context, "Type", "النوع") to "$media • ${item.mimeType}")
+        add(AppLanguage.text(context, "Folder", "المجلد") to displayFolderName(context, item.subFolder))
+        add(AppLanguage.text(context, "Size", "الحجم") to formatVaultFileSize(item.sizeBytes))
+        add(AppLanguage.text(context, "Added", "تاريخ الإضافة") to dateFormatter.format(Date(item.addedAt)))
+        if (item.isTrashed) add(AppLanguage.text(context, "Status", "الحالة") to
+            AppLanguage.text(context, "In Trash (${daysRemainingInTrash(item.trashedAt)}d left)", "في المحذوفات (متبقي ${daysRemainingInTrash(item.trashedAt)} يوم)"))
+        addAll(extraDetails)
+    }
+    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
+        text = { Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            rows.forEachIndexed { index, pair ->
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text(pair.first, color = AmoledPalette.TextMuted, fontSize = 12.sp)
+                    Text(pair.second, color = AmoledPalette.TextPrimary, fontSize = 14.sp)
+                }
+                if (index != rows.lastIndex) HorizontalDivider(color = AmoledPalette.Border)
+            }
+        } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.Accent) } })
+}
+
+@Composable
+private fun VaultMoveFileToFolderDialog(item: VaultFileItem, subFolders: List<String>, onDismiss: () -> Unit, onSelectFolder: (String) -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
+        text = { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
+            items(subFolders.distinct(), key = { it }) { folder ->
+                val selected = folder == item.subFolder
+                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
+                    .then(if (selected) Modifier.border(1.dp, AmoledPalette.Accent, RoundedCornerShape(12.dp)) else Modifier)
+                    .clickable { if (selected) onDismiss() else onSelectFolder(folder) }.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Default.Folder, null, tint = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary)
+                    Spacer(Modifier.width(12.dp))
+                    Text(displayFolderName(context, folder), color = if (selected) AmoledPalette.Accent else AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
+                    if (selected) Icon(Icons.Default.Check, null, tint = AmoledPalette.Accent)
+                }
+            }
+        } },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+}
+
+@Composable
+private fun VaultPermanentDeleteConfirmDialog(itemName: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    val context = LocalContext.current
+    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+        title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
+        text = { Text(AppLanguage.text(context, "“$itemName” will be permanently deleted and cannot be recovered.", "سيتم حذف «$itemName» نهائيًا ولن يمكن استعادته."), color = AmoledPalette.TextSecondary) },
+        confirmButton = { TextButton(onClick = onConfirm) { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+}
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun SecretVaultScreen(
@@ -308,6 +403,7 @@ fun SecretVaultScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showRenameFolderDialog by remember { mutableStateOf(false) }
     var folderBeingRenamed by remember { mutableStateOf("") }
+    var fileBeingRenamed by remember { mutableStateOf<VaultFileItem?>(null) }
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var showEmptyTrashDialog by remember { mutableStateOf(false) }
     var showChangePasscodeDialog by remember { mutableStateOf(false) }
@@ -585,6 +681,77 @@ fun SecretVaultScreen(
         safRestoreLauncher.launch(initialUri)
     }
 
+    val currentMediaType = when (currentTab) { 0 -> VaultMediaType.PHOTO; 1 -> VaultMediaType.VIDEO; else -> VaultMediaType.DOCUMENT }
+    fun foldersForMediaType(type: VaultMediaType): List<String> =
+        (listOf("General") + (if (type == currentMediaType) savedSubFolders else emptyList()) +
+            vaultFiles.filter { !it.isTrashed && it.mediaType == type }.map { it.subFolder }).filter { it.isNotBlank() }.distinct()
+    fun renameVaultItem(item: VaultFileItem, newName: String, onUpdated: ((VaultFileItem) -> Unit)? = null) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.map { if (it.id == item.id) it.copy(originalName = newName) else it } }
+            val updated = vaultFiles.firstOrNull { it.id == item.id }
+            if (saved && updated != null) { onUpdated?.invoke(updated); Toast.makeText(context, AppLanguage.text(context, "File renamed ✅", "تمت إعادة تسمية الملف ✅"), Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(context, AppLanguage.text(context, "Could not rename file.", "تعذّرت إعادة تسمية الملف."), Toast.LENGTH_LONG).show()
+        }
+    }
+    fun toggleVaultAlbumCover(item: VaultFileItem) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.map {
+                when { it.id == item.id -> it.copy(isAlbumCover = !item.isAlbumCover)
+                    !item.isTrashed && it.mediaType == item.mediaType && it.subFolder == item.subFolder -> it.copy(isAlbumCover = false)
+                    else -> it }
+            } }
+            Toast.makeText(context, if (saved) AppLanguage.text(context, "Album cover updated.", "تم تحديث غلاف الألبوم.") else AppLanguage.text(context, "Could not update album cover.", "تعذّر تحديث غلاف الألبوم."), Toast.LENGTH_SHORT).show()
+        }
+    }
+    fun moveVaultItemToFolder(item: VaultFileItem, targetFolder: String, onUpdated: ((VaultFileItem) -> Unit)? = null) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.map { if (it.id == item.id) it.copy(subFolder = targetFolder) else it } }
+            val updated = vaultFiles.firstOrNull { it.id == item.id }
+            if (saved && updated != null) { onUpdated?.invoke(updated); Toast.makeText(context, AppLanguage.text(context, "File moved to folder.", "تم نقل الملف إلى المجلد."), Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(context, AppLanguage.text(context, "Could not move file.", "تعذّر نقل الملف."), Toast.LENGTH_LONG).show()
+        }
+    }
+    fun moveVaultItemToTrash(item: VaultFileItem, onCompleted: (() -> Unit)? = null) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.map { if (it.id == item.id) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis()) else it } }
+            if (saved) { onCompleted?.invoke(); Toast.makeText(context, AppLanguage.text(context, "Moved to Trash (30 days)", "نُقل إلى المحذوفات (30 يومًا)"), Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(context, AppLanguage.text(context, "Could not move file to Trash.", "تعذّر نقل الملف إلى المحذوفات."), Toast.LENGTH_LONG).show()
+        }
+    }
+    fun restoreVaultItemFromTrash(item: VaultFileItem, onUpdated: ((VaultFileItem) -> Unit)? = null) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.map { if (it.id == item.id) it.copy(isTrashed = false, trashedAt = null) else it } }
+            val updated = vaultFiles.firstOrNull { it.id == item.id }
+            if (saved && updated != null) { onUpdated?.invoke(updated); Toast.makeText(context, AppLanguage.text(context, "File restored to vault.", "تمت استعادة الملف إلى الخزنة."), Toast.LENGTH_SHORT).show() }
+            else Toast.makeText(context, AppLanguage.text(context, "Could not restore file.", "تعذّرت استعادة الملف."), Toast.LENGTH_LONG).show()
+        }
+    }
+    fun permanentlyDeleteVaultItem(item: VaultFileItem, onCompleted: (() -> Unit)? = null) {
+        scope.launch {
+            val saved = saveVaultFilesMutation { list -> list.filterNot { it.id == item.id } }
+            if (!saved) { Toast.makeText(context, AppLanguage.text(context, "Could not delete file.", "تعذّر حذف الملف."), Toast.LENGTH_LONG).show(); return@launch }
+            val deleted = withContext(Dispatchers.IO) { deleteSafeVaultBlob(context, item.encryptedFileName) }
+            if (!deleted) {
+                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for 1 item")
+                Toast.makeText(context, AppLanguage.text(context, "File was removed from the vault index but could not be physically deleted.", "تمت إزالة الملف من فهرس الخزنة، لكن تعذّر حذفه فعليًا."), Toast.LENGTH_LONG).show()
+            } else Toast.makeText(context, AppLanguage.text(context, "File permanently deleted.", "تم حذف الملف نهائيًا."), Toast.LENGTH_SHORT).show()
+            onCompleted?.invoke()
+        }
+    }
+    fun startRestoreItemToDevice(item: VaultFileItem) {
+        pendingRestoreItems = listOf(item)
+        onPickerStateChange(true)
+        launchRestorePicker()
+    }
+
+    fileBeingRenamed?.let { target ->
+        VaultRenameFileDialog(item = target, onDismiss = { fileBeingRenamed = null }, onRename = { newName ->
+            renameVaultItem(target, newName)
+            selectedIds.clear()
+            fileBeingRenamed = null
+        })
+    }
+
     editingSecretNote?.let { secretNote ->
         NoteEditorScreen(
             activity = activity,
@@ -605,17 +772,17 @@ fun SecretVaultScreen(
     }
 
     activePdfItem?.let { pdfItem ->
-        InAppPdfViewer(item = pdfItem, onClose = {
-            SecurityCrypto.clearDecryptedTempCache(context)
-            activePdfItem = null
-        })
+        InAppPdfViewer(
+            item = pdfItem, dateFormatter = dateFormatter, subFolders = foldersForMediaType(pdfItem.mediaType),
+            onRenameItem = { item, name -> renameVaultItem(item, name) { activePdfItem = it } },
+            onMoveItemToFolder = { item, folder -> moveVaultItemToFolder(item, folder) { activePdfItem = it } },
+            onRestoreItemToDevice = { startRestoreItemToDevice(it) },
+            onMoveItemToTrash = { item -> moveVaultItemToTrash(item) { activePdfItem = null } },
+            onRestoreItemFromTrash = { item -> restoreVaultItemFromTrash(item) { activePdfItem = it } },
+            onPermanentDeleteItem = { item -> permanentlyDeleteVaultItem(item) { activePdfItem = null } },
+            onClose = { SecurityCrypto.clearDecryptedTempCache(context); activePdfItem = null }
+        )
         return
-    }
-
-    val currentMediaType = when (currentTab) {
-        0 -> VaultMediaType.PHOTO
-        1 -> VaultMediaType.VIDEO
-        else -> VaultMediaType.DOCUMENT
     }
 
     // Keep swipe navigation inside the currently selected media type and folder.
@@ -657,6 +824,15 @@ fun SecretVaultScreen(
             InAppMediaPagerViewer(
                 items = allVaultMediaList,
                 initialIndex = startIndex.coerceIn(0, allVaultMediaList.lastIndex),
+                dateFormatter = dateFormatter,
+                subFolders = foldersForMediaType(currentMediaType),
+                onRenameItem = { item, name -> renameVaultItem(item, name) },
+                onToggleAlbumCover = { toggleVaultAlbumCover(it) },
+                onMoveItemToFolder = { item, folder -> moveVaultItemToFolder(item, folder) },
+                onRestoreItemToDevice = { startRestoreItemToDevice(it) },
+                onMoveItemToTrash = { moveVaultItemToTrash(it) },
+                onRestoreItemFromTrash = { restoreVaultItemFromTrash(it) },
+                onPermanentDeleteItem = { permanentlyDeleteVaultItem(it) },
                 onClose = {
                     SecurityCrypto.clearDecryptedTempCache(context)
                     activeViewerIndex = null
@@ -713,6 +889,11 @@ fun SecretVaultScreen(
                     actions = {
                         if (selectedIds.isNotEmpty()) {
                             Row(modifier = Modifier.padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (selectedIds.size == 1) {
+                                AmoledCircleIconButton(onClick = { fileBeingRenamed = vaultFiles.firstOrNull { it.id == selectedIds.first() } }, size = 36.dp) {
+                                    Icon(Icons.Default.DriveFileRenameOutline, contentDescription = AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                                }
+                            }
                             if (filteredFiles.isNotEmpty()) {
                                 val allVisibleSelected = filteredFiles.all { it.id in selectedIds }
                                 AmoledCircleIconButton(onClick = {
@@ -2150,7 +2331,20 @@ private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targ
 // عارض الوسائط المدمج: مشغل فيديو واحد فقط، مع فك تشفير الصفحة الحالية دون الصفحات المجاورة
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose: () -> Unit) {
+fun InAppMediaPagerViewer(
+    items: List<VaultFileItem>,
+    initialIndex: Int,
+    dateFormatter: SimpleDateFormat,
+    subFolders: List<String>,
+    onRenameItem: (VaultFileItem, String) -> Unit,
+    onToggleAlbumCover: (VaultFileItem) -> Unit,
+    onMoveItemToFolder: (VaultFileItem, String) -> Unit,
+    onRestoreItemToDevice: (VaultFileItem) -> Unit,
+    onMoveItemToTrash: (VaultFileItem) -> Unit,
+    onRestoreItemFromTrash: (VaultFileItem) -> Unit,
+    onPermanentDeleteItem: (VaultFileItem) -> Unit,
+    onClose: () -> Unit
+) {
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
@@ -2163,6 +2357,12 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     var photoScale by remember { mutableFloatStateOf(1f) }
     var photoOffset by remember { mutableStateOf(Offset.Zero) }
     var photoContainerSize by remember { mutableStateOf(IntSize.Zero) }
+    var showViewerMenu by remember { mutableStateOf(false) }
+    var showPhotoControls by remember { mutableStateOf(true) }
+    var infoItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var renameItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var moveFolderItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var permanentDeleteItem by remember { mutableStateOf<VaultFileItem?>(null) }
 
     // This is the only ExoPlayer instance owned by the media viewer.
     val exoPlayer = remember(context) {
@@ -2197,6 +2397,9 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
 
     BackHandler(onBack = { exitViewer() })
+    LaunchedEffect(items.size) {
+        if (items.isEmpty()) exitViewer()
+    }
 
     DisposableEffect(Unit) {
         val window = activity?.window
@@ -2347,7 +2550,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
             modifier = Modifier.fillMaxSize(),
             userScrollEnabled = photoScale <= 1.01f
         ) { page ->
-            val item = items[page]
+            val item = items.getOrNull(page) ?: return@HorizontalPager
             val isCurrentPage = pagerState.currentPage == page
 
             if (!isCurrentPage) {
@@ -2380,10 +2583,13 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                                     translationY = photoOffset.y
                                 }
                                 .pointerInput(item.id) {
-                                    detectTapGestures(onDoubleTap = {
-                                        if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
-                                        else { photoScale = 2.5f; photoOffset = Offset.Zero }
-                                    })
+                                    detectTapGestures(
+                                        onTap = { showPhotoControls = !showPhotoControls },
+                                        onDoubleTap = {
+                                            if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
+                                            else { photoScale = 2.5f; photoOffset = Offset.Zero }
+                                        }
+                                    )
                                 }
                                 .pointerInput(item.id) {
                                     awaitEachGesture {
@@ -2457,20 +2663,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                                 if (playerView.player === exoPlayer) playerView.player = null
                             }
                         )
-                        AmoledCircleIconButton(onClick = {
-                                isFullscreenLandscape = !isFullscreenLandscape
-                                activity?.requestedOrientation = if (isFullscreenLandscape) {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                } else {
-                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                }
-                            }, size = 42.dp, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-                            Icon(
-                                if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                contentDescription = AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
-                                tint = AmoledPalette.TextPrimary,
-                                modifier = Modifier.size(22.dp))
-                        }
+
                     }
                 }
             } else {
@@ -2478,6 +2671,147 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                     CircularProgressIndicator(color = AmoledPalette.Accent)
                 }
             }
+        }
+        val active = currentItem
+        Row(
+            modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (active?.mediaType == VaultMediaType.VIDEO && !previewFailed) {
+                AmoledCircleIconButton(onClick = {
+                    isFullscreenLandscape = !isFullscreenLandscape
+                    activity?.requestedOrientation = if (isFullscreenLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }, size = 42.dp, containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+                    Icon(if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
+                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
+                }
+            }
+            Box {
+                AmoledCircleIconButton(onClick = { showViewerMenu = true }, enabled = active != null, size = 42.dp,
+                    containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+                    Icon(Icons.Default.MoreVert, AppLanguage.text(context, "More actions", "المزيد من الإجراءات"),
+                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
+                }
+                DropdownMenu(expanded = showViewerMenu, onDismissRequest = { showViewerMenu = false },
+                    modifier = Modifier.background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))) {
+                    active?.let { item ->
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Info, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); infoItem = item })
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); renameItem = item })
+                        if (!item.isTrashed && item.mediaType == VaultMediaType.PHOTO) DropdownMenuItem(
+                            text = { Text(AppLanguage.text(context, "Album cover", "غلاف الألبوم"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Star, null, tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary) },
+                            onClick = { showViewerMenu = false; onToggleAlbumCover(item) })
+                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.DriveFileMove, null, tint = AmoledPalette.PinAmber) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); moveFolderItem = item })
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Unarchive, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; exitViewer(); onRestoreItemToDevice(item) })
+                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
+                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
+                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = AmoledPalette.Danger) },
+                            onClick = {
+                                showViewerMenu = false
+                                if (item.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                                onMoveItemToTrash(item)
+                            })
+                        if (item.isTrashed) {
+                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), color = AmoledPalette.TextPrimary) },
+                                leadingIcon = { Icon(Icons.Default.Restore, null, tint = AmoledPalette.Accent) },
+                                onClick = { showViewerMenu = false; if (item.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }; onRestoreItemFromTrash(item) })
+                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) },
+                                leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = AmoledPalette.Danger) },
+                                onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); permanentDeleteItem = item })
+                        }
+                    }
+                }
+            }
+        }
+        if (currentItem?.mediaType == VaultMediaType.PHOTO && showPhotoControls && photoScale <= 1.01f) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp),
+                shape = RoundedCornerShape(28.dp),
+                color = AmoledPalette.Chrome.copy(alpha = 0.84f),
+                border = BorderStroke(1.dp, AmoledPalette.Border)
+            ) {
+                Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); infoItem = currentItem }, size = 38.dp) {
+                        Icon(Icons.Default.Info, AppLanguage.text(context, "File details", "تفاصيل الملف"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                    }
+                    AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); renameItem = currentItem }, size = 38.dp) {
+                        Icon(Icons.Default.DriveFileRenameOutline, AppLanguage.text(context, "Rename", "إعادة تسمية"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                    }
+                    if (currentItem?.isTrashed == false) {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onToggleAlbumCover) }, size = 38.dp) {
+                            Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (currentItem?.isAlbumCover == true) AmoledPalette.PinAmber else AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                        }
+                        AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); moveFolderItem = currentItem }, size = 38.dp) {
+                            Icon(Icons.Default.DriveFileMove, AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    AmoledCircleIconButton(onClick = { val item = currentItem ?: return@AmoledCircleIconButton; exitViewer(); onRestoreItemToDevice(item) }, size = 38.dp) {
+                        Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
+                    }
+                    if (currentItem?.isTrashed == false) {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onMoveItemToTrash) }, size = 38.dp,
+                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
+                            Icon(Icons.Default.Delete, AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
+                        }
+                    } else {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onRestoreItemFromTrash) }, size = 38.dp) {
+                            Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
+                        }
+                        AmoledCircleIconButton(onClick = { permanentDeleteItem = currentItem }, size = 38.dp,
+                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
+                            Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+        }
+        infoItem?.let { target ->
+            val details = buildList {
+                if (target.mediaType == VaultMediaType.PHOTO && currentBitmap != null) {
+                    add(AppLanguage.text(context, "Resolution", "الدقة") to "${currentBitmap!!.width} × ${currentBitmap!!.height}")
+                }
+                if (target.mediaType == VaultMediaType.VIDEO) {
+                    if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) add(AppLanguage.text(context, "Resolution", "الدقة") to "${exoPlayer.videoSize.width} × ${exoPlayer.videoSize.height}")
+                    if (exoPlayer.duration > 0L) {
+                        val totalSeconds = exoPlayer.duration / 1000L
+                        val hours = totalSeconds / 3600L
+                        val minutes = (totalSeconds % 3600L) / 60L
+                        val seconds = totalSeconds % 60L
+                        val duration = if (hours > 0) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+                            else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+                        add(AppLanguage.text(context, "Duration", "المدة") to duration)
+                    }
+                }
+            }
+            VaultFileInfoDialog(target, dateFormatter, details, onDismiss = { infoItem = null })
+        }
+        renameItem?.let { target ->
+            VaultRenameFileDialog(target, onDismiss = { renameItem = null }, onRename = { name ->
+                onRenameItem(target, name); renameItem = null
+            })
+        }
+        moveFolderItem?.let { target ->
+            VaultMoveFileToFolderDialog(target, subFolders, onDismiss = { moveFolderItem = null }, onSelectFolder = { folder ->
+                if (target.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                onMoveItemToFolder(target, folder); moveFolderItem = null
+            })
+        }
+        permanentDeleteItem?.let { target ->
+            VaultPermanentDeleteConfirmDialog(target.originalName, onDismiss = { permanentDeleteItem = null }, onConfirm = {
+                if (target.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                permanentDeleteItem = null
+                onPermanentDeleteItem(target)
+            })
         }
         if (items.size > 1) {
             Surface(
@@ -2487,7 +2821,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 border = BorderStroke(1.dp, AmoledPalette.Border)
             ) {
                 Text(
-                    "${pagerState.currentPage + 1} / ${items.size}",
+                    "${(pagerState.currentPage + 1).coerceIn(1, items.size)} / ${items.size}",
                     color = AmoledPalette.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -2540,7 +2874,13 @@ private class PdfDocumentHandle(
 
 // قارئ مستندات وملفات PDF مدمج بالكامل داخل الخزنة
 @Composable
-fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
+fun InAppPdfViewer(
+    item: VaultFileItem, dateFormatter: SimpleDateFormat, subFolders: List<String>,
+    onRenameItem: (VaultFileItem, String) -> Unit, onMoveItemToFolder: (VaultFileItem, String) -> Unit,
+    onRestoreItemToDevice: (VaultFileItem) -> Unit, onMoveItemToTrash: (VaultFileItem) -> Unit,
+    onRestoreItemFromTrash: (VaultFileItem) -> Unit, onPermanentDeleteItem: (VaultFileItem) -> Unit,
+    onClose: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
@@ -2549,6 +2889,11 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
     val renderMutex = remember(item.id) { Mutex() }
     var pdfHandle by remember(item.id) { mutableStateOf<PdfDocumentHandle?>(null) }
     var isClosing by remember(item.id) { mutableStateOf(false) }
+    var showPdfActions by remember { mutableStateOf(false) }
+    var showFileInfo by remember { mutableStateOf(false) }
+    var showPdfRename by remember { mutableStateOf(false) }
+    var showMoveToFolder by remember { mutableStateOf(false) }
+    var showPermanentDeleteConfirm by remember { mutableStateOf(false) }
     val pageCache = remember(item.id) {
         object : LruCache<Int, Bitmap>(
             (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(4 * 1024, 16 * 1024)
@@ -2613,16 +2958,14 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
         )
     }
 
-    fun exitPdfViewer() {
+    fun exitPdfViewer(afterClose: () -> Unit = onClose) {
         if (isClosing) return
         isClosing = true
         scope.launch {
-            withContext(NonCancellable + Dispatchers.IO) {
-                pdfHandle?.closeLocked(renderMutex)
-            }
+            withContext(NonCancellable + Dispatchers.IO) { pdfHandle?.closeLocked(renderMutex) }
             pageCache.evictAll()
             CrashReportManager.clearViewerState(context)
-            onClose()
+            afterClose()
         }
     }
 
@@ -2683,6 +3026,33 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
                 modifier = Modifier.weight(1f)
             )
             Spacer(Modifier.width(8.dp))
+
+            Box {
+                AmoledCircleIconButton(onClick = { showPdfActions = true }, enabled = !isClosing, size = 38.dp) {
+                    Icon(Icons.Default.MoreVert, AppLanguage.text(context, "More actions", "المزيد من الإجراءات"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
+                }
+                DropdownMenu(expanded = showPdfActions, onDismissRequest = { showPdfActions = false }, modifier = Modifier.background(AmoledPalette.Card)) {
+                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Default.Info, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; showFileInfo = true })
+                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), color = AmoledPalette.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; showPdfRename = true })
+                    if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Default.DriveFileMove, null, tint = AmoledPalette.PinAmber) }, onClick = { showPdfActions = false; showMoveToFolder = true })
+                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), color = AmoledPalette.TextPrimary) },
+                        leadingIcon = { Icon(Icons.Default.Unarchive, null, tint = AmoledPalette.Accent) },
+                        onClick = { showPdfActions = false; exitPdfViewer { onClose(); onRestoreItemToDevice(item) } })
+                    HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
+                    if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
+                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = AmoledPalette.Danger) },
+                        onClick = { showPdfActions = false; exitPdfViewer { onClose(); onMoveItemToTrash(item) } })
+                    if (item.isTrashed) {
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Restore, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; onRestoreItemFromTrash(item) })
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) },
+                            leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = AmoledPalette.Danger) }, onClick = { showPdfActions = false; showPermanentDeleteConfirm = true })
+                    }
+                }
+            }
             AmoledCircleIconButton(onClick = { exitPdfViewer() }, enabled = !isClosing, size = 38.dp) {
                 Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
             }
@@ -2788,6 +3158,16 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
             else -> Text(AppLanguage.text(context, "Unsupported document format. Import PDF or plain text files.", "تنسيق المستند غير مدعوم. استورد ملفات PDF أو ملفات نصية عادية."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
         }
     }
+    if (showFileInfo) VaultFileInfoDialog(item, dateFormatter,
+        if (!isTextDocument && pageCount > 0) listOf(AppLanguage.text(context, "Pages", "الصفحات") to "$pageCount") else emptyList(),
+        onDismiss = { showFileInfo = false })
+    if (showPdfRename) VaultRenameFileDialog(item, onDismiss = { showPdfRename = false },
+        onRename = { name -> showPdfRename = false; onRenameItem(item, name) })
+    if (showMoveToFolder) VaultMoveFileToFolderDialog(item, subFolders, onDismiss = { showMoveToFolder = false },
+        onSelectFolder = { folder -> showMoveToFolder = false; onMoveItemToFolder(item, folder) })
+    if (showPermanentDeleteConfirm) VaultPermanentDeleteConfirmDialog(item.originalName,
+        onDismiss = { showPermanentDeleteConfirm = false },
+        onConfirm = { showPermanentDeleteConfirm = false; exitPdfViewer { onClose(); onPermanentDeleteItem(item) } })
 }
 
 @Composable
