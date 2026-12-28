@@ -2631,20 +2631,13 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
     val latestDecryptedFile by rememberUpdatedState(decryptedFile)
     DisposableEffect(item.id, decryptedFile, pdfHandle) {
         val handle = pdfHandle
+        val fileToDelete = decryptedFile
         onDispose {
-            pageCache.evictAll()
-            CrashReportManager.clearViewerState(context)
             val isFinalDisposal = latestPdfHandle === handle && latestDecryptedFile === fileToDelete
-            if (!isFinalDisposal) {
-                if (handle != null && !handle.isClosed()) {
-                    Thread({
-                        runBlocking(Dispatchers.IO) { handle.closeLocked(renderMutex) }
-                    }, "pdf-renderer-replacement-cleanup").apply {
-                        isDaemon = true
-                        start()
-                    }
-                }
-            } else {
+            val fileWasReplaced = fileToDelete != null && latestDecryptedFile !== fileToDelete
+            if (isFinalDisposal) {
+                pageCache.evictAll()
+                CrashReportManager.clearViewerState(context)
                 if ((handle != null && !handle.isClosed()) || fileToDelete != null) {
                     Thread({
                         runBlocking(Dispatchers.IO) {
@@ -2652,6 +2645,20 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
                         }
                         SecurityCrypto.deletePreviewIfTemporary(context, fileToDelete)
                     }, "pdf-viewer-cleanup").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+            } else {
+                if ((handle != null && !handle.isClosed()) || fileWasReplaced) {
+                    Thread({
+                        runBlocking(Dispatchers.IO) {
+                            handle?.closeLocked(renderMutex)
+                        }
+                        if (fileWasReplaced) {
+                            SecurityCrypto.deletePreviewIfTemporary(context, fileToDelete)
+                        }
+                    }, "pdf-renderer-replacement-cleanup").apply {
                         isDaemon = true
                         start()
                     }
