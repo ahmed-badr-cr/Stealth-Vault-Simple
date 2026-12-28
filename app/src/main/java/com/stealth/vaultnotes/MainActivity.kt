@@ -73,6 +73,7 @@ class MainActivity : ComponentActivity() {
     private var originalBaseContext: Context? = null
     private var panicSensor: PanicSensor? = null
     private val isVaultOpenState = mutableStateOf(false)
+    private val activeVaultModeState = mutableStateOf(VaultMode.PRIMARY)
     private val appLanguageState = mutableStateOf(AppLanguage.ARABIC)
     @Volatile private var isVaultPickerActive = false
     @Volatile private var isVaultUnlockInProgress = false
@@ -83,6 +84,7 @@ class MainActivity : ComponentActivity() {
         if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
             SecurityCrypto.lockVaultSession(this)
             isVaultOpenState.value = false
+            activeVaultModeState.value = VaultMode.PRIMARY
             syncPanicSensor()
             cancelAutoLockTimer()
         }
@@ -119,6 +121,7 @@ class MainActivity : ComponentActivity() {
                     cancelAutoLockTimer()
                     SecurityCrypto.lockVaultSession(this)
                     isVaultOpenState.value = false
+                    activeVaultModeState.value = VaultMode.PRIMARY
                     syncPanicSensor()
                 }
             }
@@ -140,11 +143,14 @@ class MainActivity : ComponentActivity() {
                     },
                     printContext = originalBaseContext ?: this@MainActivity,
                     isVaultOpen = isVaultOpenState.value,
+                    vaultMode = activeVaultModeState.value,
                     onVaultStateChange = { open ->
                         if (!open) {
                             SecurityCrypto.lockVaultSession(this)
+                            activeVaultModeState.value = VaultMode.PRIMARY
                             cancelAutoLockTimer()
                         } else {
+                            activeVaultModeState.value = SecurityCrypto.getActiveVaultMode()
                             lastInteractionResetElapsed = SystemClock.elapsedRealtime()
                         }
                         isVaultOpenState.value = open
@@ -233,6 +239,7 @@ class MainActivity : ComponentActivity() {
         if ((isVaultOpenState.value || isVaultUnlockInProgress) && !isChangingConfigurations && !isVaultPickerActive) {
             SecurityCrypto.lockVaultSession(this)
             isVaultOpenState.value = false
+            activeVaultModeState.value = VaultMode.PRIMARY
             isVaultUnlockInProgress = false
         }
         // Change launcher aliases only after this Activity has left the foreground.
@@ -252,6 +259,8 @@ class MainActivity : ComponentActivity() {
         cancelAutoLockTimer()
         if (!isChangingConfigurations) {
             SecurityCrypto.lockVaultSession(this)
+            isVaultOpenState.value = false
+            activeVaultModeState.value = VaultMode.PRIMARY
         }
         super.onDestroy()
     }
@@ -272,6 +281,7 @@ fun StealthNotesApp(
     onLanguageChanged: (String) -> Unit,
     printContext: Context,
     isVaultOpen: Boolean,
+    vaultMode: VaultMode,
     onVaultStateChange: (Boolean) -> Unit,
     onVaultPickerStateChange: (Boolean) -> Unit,
     onVaultUnlockProgressChange: (Boolean) -> Unit,
@@ -533,12 +543,15 @@ fun StealthNotesApp(
 
     // 2. لو الخزنة السرية مفتوحة
     if (isVaultOpen) {
-        SecretVaultScreen(
-            activity = activity,
-            printContext = printContext,
-            onExitVault = { onVaultStateChange(false) },
-            onPickerStateChange = onVaultPickerStateChange
-        )
+        key(vaultMode) {
+            SecretVaultScreen(
+                activity = activity,
+                printContext = printContext,
+                onExitVault = { onVaultStateChange(false) },
+                onPickerStateChange = onVaultPickerStateChange,
+                vaultMode = vaultMode
+            )
+        }
         return
     }
 
