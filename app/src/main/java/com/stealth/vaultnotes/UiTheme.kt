@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
@@ -65,8 +66,11 @@ private val AmoledDarkColorScheme = darkColorScheme(
     surfaceContainerHighest = AmoledPalette.CardElevated,
     outline = AmoledPalette.Border,
     outlineVariant = AmoledPalette.Border,
-    scrim = Color(0xCC000000),
+    scrim = AmoledPalette.Canvas.copy(alpha = 0.8f),
     error = AmoledPalette.Danger,
+    onError = AmoledPalette.OnAccent,
+    errorContainer = AmoledPalette.DangerMuted,
+    onErrorContainer = AmoledPalette.Danger,
     onBackground = AmoledPalette.TextPrimary,
     onSurface = AmoledPalette.TextPrimary,
     onSurfaceVariant = AmoledPalette.TextSecondary
@@ -97,6 +101,7 @@ fun AmoledCircleIconButton(
             .clip(CircleShape)
             .background(containerColor)
             .border(1.dp, borderColor, CircleShape)
+            .alpha(if (enabled) 1f else 0.45f)
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
         content = content

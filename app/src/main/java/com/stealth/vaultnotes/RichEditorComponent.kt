@@ -44,6 +44,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -52,6 +53,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -62,6 +64,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicReference
@@ -69,32 +73,36 @@ import kotlin.math.max
 
 @Composable
 private fun EditorToolbarPillButton(
-    onClick: () -> Unit,
-    isActive: Boolean = false,
+    onClick: () -> Unit, isActive: Boolean = false, enabled: Boolean = true,
+    minWidth: Dp = 36.dp, horizontalPadding: Dp = 0.dp, modifier: Modifier = Modifier,
     content: @Composable BoxScope.() -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .size(36.dp)
-            .clip(AmoledPillShape)
-            .background(if (isActive) AmoledPalette.AccentMuted else Color.Transparent)
-            .clickable(role = Role.Button, onClick = onClick),
-        contentAlignment = Alignment.Center,
-        content = content
-    )
+    Box(modifier = modifier.defaultMinSize(minWidth = minWidth).height(36.dp)
+        .clip(AmoledPillShape)
+        .background(if (isActive) AmoledPalette.AccentMuted else Color.Transparent)
+        .alpha(if (enabled) 1f else 0.45f)
+        .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+        .padding(horizontal = horizontalPadding), contentAlignment = Alignment.Center, content = content)
 }
 
 private val EDITOR_WORD_SPLIT_REGEX = "\\s+".toRegex()
 
 private fun sanitizeEditorHtml(raw: String): String {
     var safe = raw
-        .replace(Regex("""(?is)<script\b[^>]*>.*?</script\s*>"""), "")
-        .replace(Regex("""(?is)<iframe\b[^>]*>.*?</iframe\s*>"""), "")
-        .replace(Regex("""(?is)<object\b[^>]*>.*?</object\s*>"""), "")
-        .replace(Regex("""(?is)<embed\b[^>]*?/?>"""), "")
-        .replace(Regex("""(?is)\s+on[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)"""), "")
-    safe = safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*("|')\s*javascript:[^"']*\2"""), "$1=\"#\"")
-    return safe.replace(Regex("""(?is)(href|src|action|formaction)\s*=\s*javascript:[^\s>]+"""), "$1=\"#\"")
+    val dangerousTags = listOf("script", "style", "iframe", "object", "embed", "meta", "base")
+    var pass = 0
+    while (pass < 5) {
+        val previous = safe
+        dangerousTags.forEach { tag ->
+            safe = safe.replace(Regex("""(?is)<$tag\b[^>]*>.*?</$tag\s*>"""), " ")
+            safe = safe.replace(Regex("""(?is)</?$tag\b[^>]*?/?>"""), " ")
+        }
+        pass++
+        if (safe == previous) break
+    }
+    safe = safe.replace(Regex("""(?is)([\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"""), " ")
+    safe = safe.replace(Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^"']*\2"""), "$1=\"#\"")
+    return safe.replace(Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^\s>]*"""), "$1=\"#\"")
 }
 
 private fun formatReadingTime(context: Context, seconds: Int): String {
@@ -118,10 +126,12 @@ fun NoteEditorScreen(
     onBack: () -> Unit,
     isPrivateNote: Boolean = false,
     discardIfEmpty: Boolean = false,
-    onPickerStateChange: (Boolean) -> Unit = {}
+    onPickerStateChange: (Boolean) -> Unit = {},
+    onMoveToTrash: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val saveMutex = remember(note.id) { Mutex() }
 
     var title by remember(note.id) { mutableStateOf(note.title) }
     var htmlContent by remember(note.id) { mutableStateOf(note.htmlContent) }
@@ -206,9 +216,11 @@ fun NoteEditorScreen(
                                 BitmapFactory.decodeStream(s, null, BitmapFactory.Options().apply { inSampleSize = sample })
                             }
                             if (bitmap != null) {
-                                val orientation = context.contentResolver.openInputStream(it)?.use { exifStream ->
-                                    ExifInterface(exifStream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
-                                } ?: ExifInterface.ORIENTATION_NORMAL
+                                val orientation = runCatching {
+                                    context.contentResolver.openInputStream(it)?.use { exifStream ->
+                                        ExifInterface(exifStream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+                                    } ?: ExifInterface.ORIENTATION_NORMAL
+                                }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
                                 val matrix = Matrix()
                                 when (orientation) {
                                     ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
@@ -220,8 +232,13 @@ fun NoteEditorScreen(
                                     ExifInterface.ORIENTATION_TRANSVERSE -> { matrix.preScale(-1f, 1f); matrix.postRotate(270f) }
                                 }
                                 if (!matrix.isIdentity) {
-                                    val oriented = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                                    if (oriented !== bitmap) bitmap.recycle()
+                                    val oriented = try {
+                                        Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+                                    } catch (error: Exception) {
+                                        if (!bitmap.isRecycled) bitmap.recycle()
+                                        throw error
+                                    }
+                                    if (oriented !== bitmap && !bitmap.isRecycled) bitmap.recycle()
                                     oriented
                                 } else bitmap
                             } else null
@@ -286,45 +303,34 @@ fun NoteEditorScreen(
             hasEmbeddedContent
     }
 
-    fun persistAndExit() {
-        if (isSaving) return
-        isSaving = true
-        if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) {
-            isSaving = false
-            onBack()
-            return
-        }
+    fun persistAndExitAfterFlush() {
         scope.launch {
-            try {
-                onSave(buildUpdatedNote())
-                hasBeenPersisted = true
-                Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                onBack()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
-            } finally {
-                isSaving = false
+            saveMutex.withLock {
+                try {
+                    if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) { onBack(); return@withLock }
+                    onSave(buildUpdatedNote()); hasBeenPersisted = true
+                    Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
+                    onBack()
+                } catch (e: CancellationException) { throw e
+                } catch (_: Exception) {
+                    Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+                } finally { isSaving = false }
             }
         }
     }
-
     fun saveInPlace() {
         if (isSaving) return
         isSaving = true
         val persist: () -> Unit = {
             scope.launch {
-                try {
-                    onSave(buildUpdatedNote())
-                    hasBeenPersisted = true
-                    Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
-                } finally {
-                    isSaving = false
+                saveMutex.withLock {
+                    try {
+                        onSave(buildUpdatedNote()); hasBeenPersisted = true
+                        Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+                    } catch (e: CancellationException) { throw e
+                    } catch (_: Exception) {
+                        Toast.makeText(context, AppLanguage.text(context, "Could not save note. Please try again.", "تعذّر حفظ الملاحظة. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+                    } finally { isSaving = false }
                 }
             }
         }
@@ -332,19 +338,12 @@ fun NoteEditorScreen(
         if (editorView == null) persist()
         else editorView.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges(); true;") { persist() }
     }
-
     fun saveAndExit() {
         if (isSaving) return
+        isSaving = true
         val editorView = webViewRef
-        if (editorView == null) {
-            persistAndExit()
-            return
-        }
-        editorView.evaluateJavascript(
-            "(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();"
-        ) {
-            persistAndExit()
-        }
+        if (editorView == null) persistAndExitAfterFlush()
+        else editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistAndExitAfterFlush() }
     }
 
 
@@ -376,6 +375,12 @@ fun NoteEditorScreen(
                     'html, body { background: #ffffff !important; color: #111111 !important; padding: 0 !important; margin: 0 !important; min-height: 0 !important; }' +
                     '#editor { background: #ffffff !important; color: #111111 !important; min-height: 0 !important; outline: none !important; }' +
                     'font[color="#F4F7FA" i], span[style*="#f4f7fa" i], span[style*="244, 247, 250"] { color: #111111 !important; }' +
+                    '[style*="#6B4E08" i], [style*="107, 78, 8"] { background-color: #FEF08A !important; color: #111111 !important; }' +
+                    '[style*="#0E4A6B" i], [style*="14, 74, 107"] { background-color: #BAE6FD !important; color: #111111 !important; }' +
+                    '[style*="#5E1C2B" i], [style*="94, 28, 43"] { background-color: #FECDD3 !important; color: #111111 !important; }' +
+                    '[style*="#134E3A" i], [style*="19, 78, 58"] { background-color: #A7F3D0 !important; color: #111111 !important; }' +
+                    '[style*="#3B2667" i], [style*="59, 38, 103"] { background-color: #DDD6FE !important; color: #111111 !important; }' +
+                    '[style*="#2E3545" i], [style*="46, 53, 69"] { background-color: #E2E8F0 !important; color: #111111 !important; }' +
                     'mark, span[style*="background"] { color: #111111 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
                     '#editor * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }' +
                     'img { max-width: 100% !important; height: auto !important; break-inside: avoid; }' +
@@ -427,6 +432,7 @@ fun NoteEditorScreen(
 
     DisposableEffect(note.id) {
         onDispose {
+            mainHandler.removeCallbacksAndMessages(null)
             webViewRef?.removeJavascriptInterface("AndroidBridge")
             webViewRef?.destroy()
             webViewRef = null
@@ -438,19 +444,25 @@ fun NoteEditorScreen(
     // because the vault locks and removes its editor when sent to the background.
     val saveDraftOnPause by rememberUpdatedState {
         if (isSaving || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
-        webViewRef?.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges();", null)
-        if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
-            activity.lifecycleScope.launch(NonCancellable) {
-                try {
-                    onSave(buildUpdatedNote())
-                    hasBeenPersisted = true
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    Toast.makeText(context, AppLanguage.text(context, "Could not auto-save this note. Reopen it and try saving again.", "تعذّر الحفظ التلقائي لهذه الملاحظة. افتحها مجددًا وحاول الحفظ."), Toast.LENGTH_LONG).show()
+        val persistDraft: () -> Unit = {
+            if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
+                activity.lifecycleScope.launch(NonCancellable) {
+                    saveMutex.withLock {
+                        try {
+                            if (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked()) return@withLock
+                            onSave(buildUpdatedNote()); hasBeenPersisted = true
+                        } catch (_: VaultSessionLockedException) {
+                        } catch (_: CancellationException) {
+                        } catch (_: Exception) {
+                            Toast.makeText(context, AppLanguage.text(context, "Could not auto-save this note. Reopen it and try saving again.", "تعذّر الحفظ التلقائي لهذه الملاحظة. افتحها مجددًا وحاول الحفظ."), Toast.LENGTH_LONG).show()
+                        }
+                    }
                 }
             }
         }
+        val editorView = webViewRef
+        if (editorView != null) editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistDraft() }
+        else persistDraft()
     }
     DisposableEffect(activity, note.id) {
         val observer = LifecycleEventObserver { _, event ->
@@ -489,25 +501,9 @@ fun NoteEditorScreen(
                     colors = TopAppBarDefaults.topAppBarColors(containerColor = AmoledPalette.Chrome),
                     title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextField(
-                                modifier = Modifier.weight(1f),
-                                value = title,
-                                onValueChange = { title = it },
-                                placeholder = { Text(AppLanguage.text(context, "Note title...", "عنوان الملاحظة..."), color = AmoledPalette.TextMuted) },
-                                singleLine = true,
-                                textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                                colors = TextFieldDefaults.colors(
-                                    focusedContainerColor = Color.Transparent,
-                                    unfocusedContainerColor = Color.Transparent,
-                                    focusedTextColor = AmoledPalette.TextPrimary,
-                                    unfocusedTextColor = AmoledPalette.TextPrimary,
-                                    cursorColor = AmoledPalette.Accent,
-                                    focusedIndicatorColor = Color.Transparent,
-                                    unfocusedIndicatorColor = Color.Transparent
-                                )
-                            )
+                            Text(AppLanguage.text(context, if (isPrivateNote) "Private Note" else "Note", if (isPrivateNote) "ملاحظة خاصة" else "ملاحظة"), color = AmoledPalette.TextPrimary, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
                             if (isPinned) {
-                                Spacer(Modifier.width(4.dp))
+                                Spacer(Modifier.width(6.dp))
                                 Icon(Icons.Default.PushPin, contentDescription = AppLanguage.text(context, "Pinned", "مثبّتة"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(16.dp))
                             }
                         }
@@ -558,12 +554,30 @@ fun NoteEditorScreen(
                                         leadingIcon = { Icon(Icons.Default.PictureAsPdf, contentDescription = null, tint = AmoledPalette.Accent) },
                                         onClick = { showNoteOptions = false; if (isPrivateNote) showPrivatePdfWarning = true else launchPdfExport() }
                                     )
+                                     if (onMoveToTrash != null) {
+                                         HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
+                                         DropdownMenuItem(
+                                             text = { Text(AppLanguage.text(context, "Move to Trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
+                                             leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = AmoledPalette.Danger) },
+                                             onClick = { showNoteOptions = false; onMoveToTrash() }
+                                         )
+                                     }
                                 }
                             }
                         }
                         }
                     }
                 )
+                Row(Modifier.fillMaxWidth().background(AmoledPalette.Chrome).padding(horizontal = 12.dp, vertical = 2.dp)) {
+                    TextField(
+                        modifier = Modifier.fillMaxWidth(), value = title, onValueChange = { title = it },
+                        placeholder = { Text(AppLanguage.text(context, "Note title...", "عنوان الملاحظة..."), color = AmoledPalette.TextMuted) },
+                        singleLine = true, textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
+                            focusedTextColor = AmoledPalette.TextPrimary, unfocusedTextColor = AmoledPalette.TextPrimary,
+                            cursorColor = AmoledPalette.Accent, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent)
+                    )
+                }
                 HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
             }
         },
@@ -597,6 +611,10 @@ fun NoteEditorScreen(
                             activePalette.forEach { (hex, composeColor) ->
                                 Box(
                                     modifier = Modifier.size(28.dp).clip(CircleShape).background(composeColor).border(1.dp, AmoledPalette.Border, CircleShape)
+                                        .semantics {
+                                            contentDescription = if (showColorPickerForText) AppLanguage.text(context, "Text color $hex", "لون النص $hex")
+                                            else AppLanguage.text(context, "Highlight color $hex", "لون التمييز $hex")
+                                        }
                                         .clickable {
                                             if (showColorPickerForText) webViewRef?.evaluateJavascript("runEditorCommand('foreColor', '$hex');", null)
                                             else webViewRef?.evaluateJavascript(if (hex == "transparent") "clearHighlight(); notifyEditorChanged(); syncFormattingState();" else "runEditorCommand('hiliteColor', '$hex');", null)
@@ -614,29 +632,27 @@ fun NoteEditorScreen(
                     val groupDivider: @Composable () -> Unit = {
                         Box(Modifier.padding(horizontal = 4.dp).width(1.dp).height(20.dp).background(AmoledPalette.Border))
                     }
-                    val compactTextButtonModifier = Modifier.defaultMinSize(minWidth = 36.dp, minHeight = 36.dp)
-                    val compactTextButtonPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                     Row(modifier = Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 5.dp, vertical = 5.dp), verticalAlignment = Alignment.CenterVertically) {
                         // Group 1 — Style
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isBoldActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('bold');", null) }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, isActive = isBoldActive, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('bold');", null) }) {
                             Text("B", color = if (isBoldActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontWeight = FontWeight.ExtraBold, fontSize = 17.sp)
                         }
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isItalicActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('italic');", null) }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, isActive = isItalicActive, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('italic');", null) }) {
                             Text("I", color = if (isItalicActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, fontStyle = FontStyle.Italic, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isUnderlineActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('underline');", null) }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, isActive = isUnderlineActive, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('underline');", null) }) {
                             Text("U", color = if (isUnderlineActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.Underline, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (isStrikeActive) AmoledPalette.AccentMuted else Color.Transparent), contentPadding = compactTextButtonPadding, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('strikeThrough');", null) }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, isActive = isStrikeActive, onClick = { closePickers(); webViewRef?.evaluateJavascript("runEditorCommand('strikeThrough');", null) }) {
                             Text("S", color = if (isStrikeActive) AmoledPalette.Accent else AmoledPalette.TextPrimary, textDecoration = TextDecoration.LineThrough, fontWeight = FontWeight.Bold, fontSize = 17.sp)
                         }
                         groupDivider()
                         // Group 2 — Size & Color
-                        TextButton(modifier = compactTextButtonModifier, contentPadding = compactTextButtonPadding, enabled = fontSizeLevel > 1, onClick = { closePickers(); if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, enabled = fontSizeLevel > 1, onClick = { closePickers(); if (fontSizeLevel > 1) { fontSizeLevel--; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
                             Text("A-", color = if (fontSizeLevel <= 1) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                         Text("$fontSizeLevel", color = AmoledPalette.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(horizontal = 2.dp))
-                        TextButton(modifier = compactTextButtonModifier, contentPadding = compactTextButtonPadding, enabled = fontSizeLevel < 7, onClick = { closePickers(); if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
+                        EditorToolbarPillButton(horizontalPadding = 8.dp, enabled = fontSizeLevel < 7, onClick = { closePickers(); if (fontSizeLevel < 7) { fontSizeLevel++; webViewRef?.evaluateJavascript("applyFontSize($fontSizeLevel);", null) } }) {
                             Text("A+", color = if (fontSizeLevel >= 7) AmoledPalette.TextMuted else AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
                         }
                         EditorToolbarPillButton(onClick = { showColorPickerForText = !showColorPickerForText; showHighlightPicker = false }, isActive = showColorPickerForText) {
@@ -674,10 +690,10 @@ fun NoteEditorScreen(
                             val icon = when (alignState) { 0 -> Icons.Filled.FormatAlignRight; 1 -> Icons.Default.FormatAlignCenter; else -> Icons.Filled.FormatAlignLeft }
                             Icon(icon, contentDescription = AppLanguage.text(context, "Alignment", "المحاذاة"), tint = if (alignState != defaultAlignForDirection) AmoledPalette.Accent else AmoledPalette.TextPrimary)
                         }
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (textDirection == "rtl") AmoledPalette.AccentMuted else Color.Transparent).semantics { contentDescription = AppLanguage.text(context, "Right-to-left text direction", "اتجاه النص من اليمين إلى اليسار") }, contentPadding = compactTextButtonPadding, onClick = { closePickers(); textDirection = "rtl"; alignState = 0; webViewRef?.evaluateJavascript("setTextDirection('rtl');", null) }) {
+                        EditorToolbarPillButton(modifier = Modifier.semantics { contentDescription = AppLanguage.text(context, "Right-to-left text direction", "اتجاه النص من اليمين إلى اليسار") }, horizontalPadding = 8.dp, isActive = textDirection == "rtl", onClick = { closePickers(); textDirection = "rtl"; alignState = 0; webViewRef?.evaluateJavascript("setTextDirection('rtl');", null) }) {
                             Text("RTL", color = if (textDirection == "rtl") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
-                        TextButton(modifier = compactTextButtonModifier.clip(AmoledPillShape).background(if (textDirection == "ltr") AmoledPalette.AccentMuted else Color.Transparent).semantics { contentDescription = AppLanguage.text(context, "Left-to-right text direction", "اتجاه النص من اليسار إلى اليمين") }, contentPadding = compactTextButtonPadding, onClick = { closePickers(); textDirection = "ltr"; alignState = 2; webViewRef?.evaluateJavascript("setTextDirection('ltr');", null) }) {
+                        EditorToolbarPillButton(modifier = Modifier.semantics { contentDescription = AppLanguage.text(context, "Left-to-right text direction", "اتجاه النص من اليسار إلى اليمين") }, horizontalPadding = 8.dp, isActive = textDirection == "ltr", onClick = { closePickers(); textDirection = "ltr"; alignState = 2; webViewRef?.evaluateJavascript("setTextDirection('ltr');", null) }) {
                             Text("LTR", color = if (textDirection == "ltr") AmoledPalette.Accent else AmoledPalette.TextSecondary, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                         }
                     }
@@ -698,7 +714,8 @@ fun NoteEditorScreen(
                 .padding(padding)
         ) {
             // محرر النصوص المتقدم المعزول أمنياً
-            AndroidView(
+            key(note.id) {
+                AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     WebView(activity).apply {
@@ -1283,7 +1300,8 @@ fun NoteEditorScreen(
                         webViewRef = this
                     }
                 }
-            )
+                )
+            }
 
 
         }
