@@ -134,6 +134,15 @@ private fun formatVaultFileSize(bytes: Long): String = when {
     else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
 }
 
+private fun splitFileNameAndExtension(originalName: String): Pair<String, String> {
+    val lastDot = originalName.lastIndexOf('.')
+    if (lastDot > 0 && lastDot < originalName.lastIndex) {
+        val ext = originalName.substring(lastDot)
+        if (ext.length in 2..11 && ext.drop(1).all { it.isLetterOrDigit() }) return originalName.substring(0, lastDot) to ext
+    }
+    return originalName to ""
+}
+
 @Composable
 private fun amoledOutlinedTextFieldColors() = OutlinedTextFieldDefaults.colors(
     focusedContainerColor = AmoledPalette.CardElevated, unfocusedContainerColor = AmoledPalette.CardElevated,
@@ -308,6 +317,7 @@ fun SecretVaultScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var showRenameFolderDialog by remember { mutableStateOf(false) }
     var folderBeingRenamed by remember { mutableStateOf("") }
+    var fileBeingRenamed by remember { mutableStateOf<VaultFileItem?>(null) }
     var showMoveFolderDialog by remember { mutableStateOf(false) }
     var showEmptyTrashDialog by remember { mutableStateOf(false) }
     var showChangePasscodeDialog by remember { mutableStateOf(false) }
@@ -585,6 +595,32 @@ fun SecretVaultScreen(
         safRestoreLauncher.launch(initialUri)
     }
 
+    fileBeingRenamed?.let { target ->
+        var renameValue by remember(target.id) { mutableStateOf(splitFileNameAndExtension(target.originalName).first) }
+        val extension = remember(target.originalName) { splitFileNameAndExtension(target.originalName).second }
+        AlertDialog(onDismissRequest = { fileBeingRenamed = null }, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
+            title = { Text(AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), color = AmoledPalette.TextPrimary) },
+            text = { OutlinedTextField(value = renameValue, onValueChange = { renameValue = it }, singleLine = true,
+                suffix = { if (extension.isNotEmpty()) Text(extension, color = AmoledPalette.TextMuted) },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                colors = amoledOutlinedTextFieldColors()) },
+            confirmButton = { TextButton(onClick = {
+                val clean = renameValue.trim()
+                val invalid = clean.isBlank() || clean.length > 80 || clean == "." || clean == ".." || clean.any { it in charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\u0000') }
+                if (invalid) Toast.makeText(context, AppLanguage.text(context, "Invalid file name.", "اسم الملف غير صالح."), Toast.LENGTH_SHORT).show()
+                else if (clean == splitFileNameAndExtension(target.originalName).first) fileBeingRenamed = null
+                else scope.launch {
+                    val saved = saveVaultFilesMutation { latest -> latest.map { if (it.id == target.id) it.copy(originalName = clean + extension) else it } }
+                    if (saved) {
+                        selectedIds.clear()
+                        Toast.makeText(context, AppLanguage.text(context, "File renamed ✅", "تمت إعادة تسمية الملف ✅"), Toast.LENGTH_SHORT).show()
+                    } else Toast.makeText(context, AppLanguage.text(context, "Could not rename file.", "تعذّرت إعادة تسمية الملف."), Toast.LENGTH_LONG).show()
+                    fileBeingRenamed = null
+                }
+            }) { Text(AppLanguage.text(context, "Save", "حفظ"), color = AmoledPalette.Accent) } },
+            dismissButton = { TextButton(onClick = { fileBeingRenamed = null }) { Text(AppLanguage.text(context, "Cancel", "إلغاء")) } })
+    }
+
     editingSecretNote?.let { secretNote ->
         NoteEditorScreen(
             activity = activity,
@@ -713,6 +749,11 @@ fun SecretVaultScreen(
                     actions = {
                         if (selectedIds.isNotEmpty()) {
                             Row(modifier = Modifier.padding(end = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (selectedIds.size == 1) {
+                                AmoledCircleIconButton(onClick = { fileBeingRenamed = vaultFiles.firstOrNull { it.id == selectedIds.first() } }, size = 36.dp) {
+                                    Icon(Icons.Default.DriveFileRenameOutline, contentDescription = AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                                }
+                            }
                             if (filteredFiles.isNotEmpty()) {
                                 val allVisibleSelected = filteredFiles.all { it.id in selectedIds }
                                 AmoledCircleIconButton(onClick = {
