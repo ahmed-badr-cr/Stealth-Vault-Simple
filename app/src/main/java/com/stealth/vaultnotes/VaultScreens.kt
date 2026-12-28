@@ -42,6 +42,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -105,6 +106,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -2187,7 +2189,10 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
 
     fun exitViewer() {
+        runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+        isFullscreenLandscape = false
         activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        CrashReportManager.clearViewerState(context)
         onClose()
     }
 
@@ -2252,6 +2257,13 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
         }
     }
 
+
+    LaunchedEffect(currentItem?.id, currentItem?.mediaType) {
+        if (isFullscreenLandscape && currentItem?.mediaType != VaultMediaType.VIDEO) {
+            isFullscreenLandscape = false
+            activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+    }
 
     LaunchedEffect(currentItem?.id) {
         // Detach and stop the previous media source before its decrypted file is removed.
@@ -2414,39 +2426,51 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                     }
                 }
             } else if (item.mediaType == VaultMediaType.VIDEO) {
-                Box(Modifier.fillMaxSize()) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                player = exoPlayer
-                                useController = true
-                                setShowFastForwardButton(true)
-                                setShowRewindButton(true)
+                if (previewFailed) {
+                    Box(
+                        Modifier.fillMaxSize().background(AmoledPalette.Canvas),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            AppLanguage.text(context, "Unable to play this video. The file may be corrupted or unsupported.", "تعذّر تشغيل هذا الفيديو. قد يكون الملف تالفًا أو بترميز غير مدعوم."),
+                            color = AmoledPalette.TextPrimary,
+                            modifier = Modifier.padding(24.dp),
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                } else {
+                    Box(Modifier.fillMaxSize()) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    player = exoPlayer
+                                    useController = true
+                                    setShowFastForwardButton(true)
+                                    setShowRewindButton(true)
+                                }
+                            },
+                            update = { playerView ->
+                                if (playerView.player !== exoPlayer) playerView.player = exoPlayer
+                            },
+                            onRelease = { playerView ->
+                                if (playerView.player === exoPlayer) playerView.player = null
                             }
-                        },
-                        update = { view ->
-                            if (view.player !== exoPlayer) view.player = exoPlayer
-                        },
-                        onRelease = { view ->
-                            // Detach the shared player when this page leaves composition.
-                            if (view.player === exoPlayer) view.player = null
+                        )
+                        AmoledCircleIconButton(onClick = {
+                                isFullscreenLandscape = !isFullscreenLandscape
+                                activity?.requestedOrientation = if (isFullscreenLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                }
+                            }, size = 42.dp, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+                            Icon(
+                                if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                                contentDescription = AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
+                                tint = AmoledPalette.TextPrimary,
+                                modifier = Modifier.size(22.dp))
                         }
-                    )
-                    // زر ملء الشاشة وتدوير العرض للفيديو
-                    AmoledCircleIconButton(onClick = {
-                            isFullscreenLandscape = !isFullscreenLandscape
-                            activity?.requestedOrientation = if (isFullscreenLandscape) {
-                                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                            } else {
-                                ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                            }
-                        }, size = 42.dp, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-                        Icon(
-                            if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                            contentDescription = AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
-                            tint = AmoledPalette.TextPrimary,
-                            modifier = Modifier.size(22.dp))
                     }
                 }
             } else {
@@ -2477,15 +2501,62 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
 }
 
+private class PdfDocumentHandle(
+    val descriptor: ParcelFileDescriptor,
+    val renderer: PdfRenderer,
+    val pageCount: Int
+) {
+    private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun isClosed(): Boolean = closed.get()
+
+    suspend fun closeLocked(renderMutex: Mutex) {
+        renderMutex.withLock {
+            if (closed.compareAndSet(false, true)) {
+                runCatching { renderer.close() }
+                runCatching { descriptor.close() }
+            }
+        }
+    }
+
+    suspend fun renderPage(renderMutex: Mutex, pageIndex: Int): Bitmap? =
+        renderMutex.withLock {
+            if (closed.get() || pageIndex !in 0 until pageCount) return@withLock null
+            try {
+                renderer.openPage(pageIndex).use { page ->
+                    val scale = minOf(2f, 1600f / maxOf(page.width, page.height).toFloat())
+                    val width = (page.width * scale).toInt().coerceAtLeast(1)
+                    val height = (page.height * scale).toInt().coerceAtLeast(1)
+                    Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bitmap ->
+                        bitmap.eraseColor(android.graphics.Color.WHITE)
+                        page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    }
+                }
+            } catch (_: Exception) {
+                null
+            }
+        }
+}
+
 // قارئ مستندات وملفات PDF مدمج بالكامل داخل الخزنة
 @Composable
 fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
     val context = LocalContext.current
-    BackHandler(onBack = onClose)
+    val scope = rememberCoroutineScope()
 
     var isDecrypting by remember(item.id) { mutableStateOf(true) }
     var decryptedFile by remember(item.id) { mutableStateOf<File?>(null) }
     val renderMutex = remember(item.id) { Mutex() }
+    var pdfHandle by remember(item.id) { mutableStateOf<PdfDocumentHandle?>(null) }
+    var isClosing by remember(item.id) { mutableStateOf(false) }
+    val pageCache = remember(item.id) {
+        object : LruCache<Int, Bitmap>(
+            (Runtime.getRuntime().maxMemory() / 1024L / 16L).toInt().coerceIn(4 * 1024, 16 * 1024)
+        ) {
+            override fun sizeOf(key: Int, value: Bitmap): Int =
+                (value.byteCount / 1024).coerceAtLeast(1)
+        }
+    }
 
     LaunchedEffect(item.id) {
         isDecrypting = true
@@ -2493,13 +2564,29 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
         isDecrypting = false
     }
 
-    DisposableEffect(item.id, decryptedFile) {
-        // Capture the file for this effect instance so disposal cannot delete a newer preview.
-        val fileToDelete = decryptedFile
-        onDispose { SecurityCrypto.deletePreviewIfTemporary(context, fileToDelete) }
+    val isTextDocument = item.mimeType.startsWith("text/") || item.originalName.endsWith(".txt", ignoreCase = true)
+
+    LaunchedEffect(item.id, decryptedFile, isTextDocument) {
+        val previousHandle = pdfHandle
+        pdfHandle = null
+        if (previousHandle != null) previousHandle.closeLocked(renderMutex)
+        if (!isTextDocument && decryptedFile != null && decryptedFile!!.exists()) {
+            val opened = withContext(Dispatchers.IO) {
+                var descriptor: ParcelFileDescriptor? = null
+                try {
+                    val openedDescriptor = ParcelFileDescriptor.open(decryptedFile!!, ParcelFileDescriptor.MODE_READ_ONLY)
+                    descriptor = openedDescriptor
+                    val renderer = PdfRenderer(openedDescriptor)
+                    PdfDocumentHandle(openedDescriptor, renderer, renderer.pageCount).also { descriptor = null }
+                } catch (_: Exception) {
+                    runCatching { descriptor?.close() }
+                    null
+                }
+            }
+            pdfHandle = opened
+        }
     }
 
-    val isTextDocument = item.mimeType.startsWith("text/") || item.originalName.endsWith(".txt", ignoreCase = true)
     val textContent by produceState<String?>(initialValue = null, key1 = decryptedFile, key2 = isTextDocument) {
         value = if (isTextDocument && decryptedFile != null) withContext(Dispatchers.IO) {
             try {
@@ -2508,14 +2595,67 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
         } else null
     }
 
-    val pageCount by produceState(initialValue = 0, key1 = decryptedFile, key2 = isTextDocument) {
-        value = withContext(Dispatchers.IO) {
-            if (isTextDocument || decryptedFile == null || !decryptedFile!!.exists()) 0 else {
-                try {
-                    ParcelFileDescriptor.open(decryptedFile!!, ParcelFileDescriptor.MODE_READ_ONLY).use { descriptor ->
-                        PdfRenderer(descriptor).use { it.pageCount }
+    val pageCount = pdfHandle?.pageCount ?: 0
+    val listState = rememberLazyListState()
+    val currentPageIndex by remember(listState) {
+        derivedStateOf { listState.firstVisibleItemIndex }
+    }
+    var pdfScale by remember(item.id) { mutableFloatStateOf(1f) }
+    var pdfOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
+    var pdfContainerSize by remember(item.id) { mutableStateOf(IntSize.Zero) }
+
+    LaunchedEffect(item.id, currentPageIndex, isTextDocument, pdfHandle) {
+        CrashReportManager.setViewerState(
+            context = context,
+            page = if (isTextDocument) 0 else currentPageIndex,
+            mediaType = "DOCUMENT",
+            itemId = item.id
+        )
+    }
+
+    fun exitPdfViewer() {
+        if (isClosing) return
+        isClosing = true
+        scope.launch {
+            withContext(NonCancellable + Dispatchers.IO) {
+                pdfHandle?.closeLocked(renderMutex)
+            }
+            pageCache.evictAll()
+            CrashReportManager.clearViewerState(context)
+            onClose()
+        }
+    }
+
+    BackHandler(onBack = { exitPdfViewer() })
+    val latestPdfHandle by rememberUpdatedState(pdfHandle)
+    val latestDecryptedFile by rememberUpdatedState(decryptedFile)
+    DisposableEffect(item.id, decryptedFile, pdfHandle) {
+        val handle = pdfHandle
+        onDispose {
+            pageCache.evictAll()
+            CrashReportManager.clearViewerState(context)
+            val isFinalDisposal = latestPdfHandle === handle && latestDecryptedFile === fileToDelete
+            if (!isFinalDisposal) {
+                if (handle != null && !handle.isClosed()) {
+                    Thread({
+                        runBlocking(Dispatchers.IO) { handle.closeLocked(renderMutex) }
+                    }, "pdf-renderer-replacement-cleanup").apply {
+                        isDaemon = true
+                        start()
                     }
-                } catch (_: Exception) { 0 }
+                }
+            } else {
+                if ((handle != null && !handle.isClosed()) || fileToDelete != null) {
+                    Thread({
+                        runBlocking(Dispatchers.IO) {
+                            handle?.closeLocked(renderMutex)
+                        }
+                        SecurityCrypto.deletePreviewIfTemporary(context, fileToDelete)
+                    }, "pdf-viewer-cleanup").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
             }
         }
     }
@@ -2527,9 +2667,16 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(item.originalName, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold, maxLines = 1, modifier = Modifier.weight(1f))
+            Text(
+                item.originalName,
+                color = AmoledPalette.TextPrimary,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
             Spacer(Modifier.width(8.dp))
-            AmoledCircleIconButton(onClick = onClose, size = 38.dp) {
+            AmoledCircleIconButton(onClick = { exitPdfViewer() }, enabled = !isClosing, size = 38.dp) {
                 Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
             }
         }
@@ -2549,13 +2696,85 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
             isTextDocument -> Text(AppLanguage.text(context, "Unable to read this text document.", "تعذّرت قراءة هذا المستند النصي."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
             pageCount > 0 -> {
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 16.dp + navBarBottom),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                Box(
+                    Modifier.fillMaxSize()
+                        .onSizeChanged { pdfContainerSize = it }
+                        .clipToBounds()
+                        .pointerInput(item.id) {
+                            detectTapGestures(onDoubleTap = {
+                                if (pdfScale > 1.01f) {
+                                    pdfScale = 1f
+                                    pdfOffset = Offset.Zero
+                                } else {
+                                    pdfScale = 2.2f
+                                }
+                            })
+                        }
+                        .pointerInput(item.id) {
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false)
+                                do {
+                                    val event = awaitPointerEvent()
+                                    val zoomChange = event.calculateZoom()
+                                    val panChange = event.calculatePan()
+                                    val isMultiTouch = event.changes.size > 1
+                                    if (isMultiTouch || pdfScale > 1.01f) {
+                                        val newScale = (pdfScale * zoomChange).coerceIn(1f, 4f)
+                                        if (newScale <= 1.01f) {
+                                            pdfScale = 1f
+                                            pdfOffset = Offset.Zero
+                                        } else {
+                                            val maxX = (pdfContainerSize.width * (newScale - 1f)) / 2f
+                                            val maxY = (pdfContainerSize.height * (newScale - 1f)) / 2f
+                                            pdfScale = newScale
+                                            pdfOffset = Offset(
+                                                (pdfOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                (pdfOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                            )
+                                        }
+                                    }
+                                    if (isMultiTouch || (pdfScale > 1.01f && panChange != Offset.Zero)) {
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
+                            }
+                        },
+                    contentAlignment = Alignment.Center
                 ) {
-                    items(pageCount, key = { it }) { pageIndex ->
-                        PdfPageImage(file = decryptedFile!!, pageIndex = pageIndex, renderMutex = renderMutex)
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize().graphicsLayer {
+                            scaleX = pdfScale
+                            scaleY = pdfScale
+                            translationX = pdfOffset.x
+                            translationY = pdfOffset.y
+                        },
+                        userScrollEnabled = pdfScale <= 1.01f,
+                        contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 16.dp + navBarBottom),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(pageCount, key = { it }) { pageIndex ->
+                            PdfPageImage(
+                                pdfHandle = pdfHandle,
+                                pageIndex = pageIndex,
+                                renderMutex = renderMutex,
+                                pageCache = pageCache
+                            )
+                        }
+                    }
+                    Surface(
+                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 14.dp),
+                        shape = RoundedCornerShape(50),
+                        color = AmoledPalette.Chrome.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, AmoledPalette.Border)
+                    ) {
+                        Text(
+                            "${(currentPageIndex + 1).coerceIn(1, pageCount)} / $pageCount",
+                            color = AmoledPalette.TextPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }
@@ -2565,33 +2784,18 @@ fun InAppPdfViewer(item: VaultFileItem, onClose: () -> Unit) {
 }
 
 @Composable
-private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
+private fun PdfPageImage(
+    pdfHandle: PdfDocumentHandle?,
+    pageIndex: Int,
+    renderMutex: Mutex,
+    pageCache: LruCache<Int, Bitmap>
+) {
     val context = LocalContext.current
-    val renderResult by produceState<Pair<Bitmap?, Boolean>>(initialValue = null to false, file, pageIndex) {
-        val rendered = withContext(Dispatchers.IO) {
-            renderMutex.withLock {
-                var descriptor: ParcelFileDescriptor? = null
-                var renderer: PdfRenderer? = null
-                try {
-                    descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                    renderer = PdfRenderer(descriptor)
-                    renderer.openPage(pageIndex).use { page ->
-                        val scale = minOf(2f, 1600f / maxOf(page.width, page.height).toFloat())
-                        val width = (page.width * scale).toInt().coerceAtLeast(1)
-                        val height = (page.height * scale).toInt().coerceAtLeast(1)
-                        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also { bmp ->
-                            bmp.eraseColor(android.graphics.Color.WHITE)
-                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        }
-                    }
-                } catch (_: Exception) {
-                    null
-                } finally {
-                    try { renderer?.close() } catch (_: Exception) {}
-                    try { descriptor?.close() } catch (_: Exception) {}
-                }
-            }
-        }
+    val renderResult by produceState<Pair<Bitmap?, Boolean>>(initialValue = null to false, pdfHandle, pageIndex) {
+        val cached = pageCache.get(pageIndex)
+        val rendered = if (cached != null) cached else withContext(Dispatchers.IO) {
+            pdfHandle?.renderPage(renderMutex, pageIndex)
+        }?.also { bitmap -> pageCache.put(pageIndex, bitmap) }
         value = rendered to true
     }
     val bitmap = renderResult.first
@@ -2599,10 +2803,10 @@ private fun PdfPageImage(file: File, pageIndex: Int, renderMutex: Mutex) {
 
     if (bitmap != null) {
         Image(
-            bitmap = bitmap!!.asImageBitmap(),
+            bitmap = bitmap.asImageBitmap(),
             contentDescription = AppLanguage.text(context, "PDF page ${pageIndex + 1}", "صفحة PDF رقم ${pageIndex + 1}"),
             contentScale = ContentScale.FillWidth,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(AmoledPalette.TextPrimary)
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(Color.White)
         )
     } else if (isFinished) {
         Box(
