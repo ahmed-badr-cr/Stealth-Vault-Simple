@@ -109,3 +109,11 @@ jobs:
           path: app/build/outputs/apk/release/app-release.apk
           if-no-files-found: error
           retention-days: 3
+
+      - name: Upload Release R8 Mapping Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Stealth-Vault-Simple-v${{ env.APP_VERSION_NAME }}-R8-Mapping
+          path: app/build/outputs/mapping/release/mapping.txt
+          if-no-files-found: error
+          retention-days: 30

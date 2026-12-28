@@ -18,7 +18,6 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
--keepattributes JavascriptInterface
 
 # Retain useful crash line numbers while replacing source filenames.
 -keepattributes SourceFile,LineNumberTable
