@@ -824,6 +824,15 @@ fun SecretVaultScreen(
             InAppMediaPagerViewer(
                 items = allVaultMediaList,
                 initialIndex = startIndex.coerceIn(0, allVaultMediaList.lastIndex),
+                dateFormatter = dateFormatter,
+                subFolders = foldersForMediaType(currentMediaType),
+                onRenameItem = { item, name -> renameVaultItem(item, name) },
+                onToggleAlbumCover = { toggleVaultAlbumCover(it) },
+                onMoveItemToFolder = { item, folder -> moveVaultItemToFolder(item, folder) },
+                onRestoreItemToDevice = { startRestoreItemToDevice(it) },
+                onMoveItemToTrash = { moveVaultItemToTrash(it) },
+                onRestoreItemFromTrash = { restoreVaultItemFromTrash(it) },
+                onPermanentDeleteItem = { permanentlyDeleteVaultItem(it) },
                 onClose = {
                     SecurityCrypto.clearDecryptedTempCache(context)
                     activeViewerIndex = null
@@ -2322,7 +2331,20 @@ private fun decodeVaultSampledBitmap(context: Context, item: VaultFileItem, targ
 // عارض الوسائط المدمج: مشغل فيديو واحد فقط، مع فك تشفير الصفحة الحالية دون الصفحات المجاورة
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose: () -> Unit) {
+fun InAppMediaPagerViewer(
+    items: List<VaultFileItem>,
+    initialIndex: Int,
+    dateFormatter: SimpleDateFormat,
+    subFolders: List<String>,
+    onRenameItem: (VaultFileItem, String) -> Unit,
+    onToggleAlbumCover: (VaultFileItem) -> Unit,
+    onMoveItemToFolder: (VaultFileItem, String) -> Unit,
+    onRestoreItemToDevice: (VaultFileItem) -> Unit,
+    onMoveItemToTrash: (VaultFileItem) -> Unit,
+    onRestoreItemFromTrash: (VaultFileItem) -> Unit,
+    onPermanentDeleteItem: (VaultFileItem) -> Unit,
+    onClose: () -> Unit
+) {
     val context = LocalContext.current
     val activity = context as? Activity
     val view = LocalView.current
@@ -2335,6 +2357,12 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     var photoScale by remember { mutableFloatStateOf(1f) }
     var photoOffset by remember { mutableStateOf(Offset.Zero) }
     var photoContainerSize by remember { mutableStateOf(IntSize.Zero) }
+    var showViewerMenu by remember { mutableStateOf(false) }
+    var showPhotoControls by remember { mutableStateOf(true) }
+    var infoItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var renameItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var moveFolderItem by remember { mutableStateOf<VaultFileItem?>(null) }
+    var permanentDeleteItem by remember { mutableStateOf<VaultFileItem?>(null) }
 
     // This is the only ExoPlayer instance owned by the media viewer.
     val exoPlayer = remember(context) {
@@ -2369,6 +2397,9 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
     }
 
     BackHandler(onBack = { exitViewer() })
+    LaunchedEffect(items.size) {
+        if (items.isEmpty()) exitViewer()
+    }
 
     DisposableEffect(Unit) {
         val window = activity?.window
@@ -2519,7 +2550,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
             modifier = Modifier.fillMaxSize(),
             userScrollEnabled = photoScale <= 1.01f
         ) { page ->
-            val item = items[page]
+            val item = items.getOrNull(page) ?: return@HorizontalPager
             val isCurrentPage = pagerState.currentPage == page
 
             if (!isCurrentPage) {
@@ -2552,10 +2583,13 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                                     translationY = photoOffset.y
                                 }
                                 .pointerInput(item.id) {
-                                    detectTapGestures(onDoubleTap = {
-                                        if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
-                                        else { photoScale = 2.5f; photoOffset = Offset.Zero }
-                                    })
+                                    detectTapGestures(
+                                        onTap = { showPhotoControls = !showPhotoControls },
+                                        onDoubleTap = {
+                                            if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
+                                            else { photoScale = 2.5f; photoOffset = Offset.Zero }
+                                        }
+                                    )
                                 }
                                 .pointerInput(item.id) {
                                     awaitEachGesture {
@@ -2629,20 +2663,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                                 if (playerView.player === exoPlayer) playerView.player = null
                             }
                         )
-                        AmoledCircleIconButton(onClick = {
-                                isFullscreenLandscape = !isFullscreenLandscape
-                                activity?.requestedOrientation = if (isFullscreenLandscape) {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                } else {
-                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                                }
-                            }, size = 42.dp, modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-                            Icon(
-                                if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                                contentDescription = AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
-                                tint = AmoledPalette.TextPrimary,
-                                modifier = Modifier.size(22.dp))
-                        }
+
                     }
                 }
             } else {
@@ -2650,6 +2671,147 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                     CircularProgressIndicator(color = AmoledPalette.Accent)
                 }
             }
+        }
+        val active = currentItem
+        Row(
+            modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (active?.mediaType == VaultMediaType.VIDEO && !previewFailed) {
+                AmoledCircleIconButton(onClick = {
+                    isFullscreenLandscape = !isFullscreenLandscape
+                    activity?.requestedOrientation = if (isFullscreenLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }, size = 42.dp, containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+                    Icon(if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
+                        AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
+                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
+                }
+            }
+            Box {
+                AmoledCircleIconButton(onClick = { showViewerMenu = true }, enabled = active != null, size = 42.dp,
+                    containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
+                    Icon(Icons.Default.MoreVert, AppLanguage.text(context, "More actions", "المزيد من الإجراءات"),
+                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
+                }
+                DropdownMenu(expanded = showViewerMenu, onDismissRequest = { showViewerMenu = false },
+                    modifier = Modifier.background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))) {
+                    active?.let { item ->
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Info, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); infoItem = item })
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); renameItem = item })
+                        if (!item.isTrashed && item.mediaType == VaultMediaType.PHOTO) DropdownMenuItem(
+                            text = { Text(AppLanguage.text(context, "Album cover", "غلاف الألبوم"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Star, null, tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary) },
+                            onClick = { showViewerMenu = false; onToggleAlbumCover(item) })
+                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.DriveFileMove, null, tint = AmoledPalette.PinAmber) },
+                            onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); moveFolderItem = item })
+                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), color = AmoledPalette.TextPrimary) },
+                            leadingIcon = { Icon(Icons.Default.Unarchive, null, tint = AmoledPalette.Accent) },
+                            onClick = { showViewerMenu = false; exitViewer(); onRestoreItemToDevice(item) })
+                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
+                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
+                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = AmoledPalette.Danger) },
+                            onClick = {
+                                showViewerMenu = false
+                                if (item.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                                onMoveItemToTrash(item)
+                            })
+                        if (item.isTrashed) {
+                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), color = AmoledPalette.TextPrimary) },
+                                leadingIcon = { Icon(Icons.Default.Restore, null, tint = AmoledPalette.Accent) },
+                                onClick = { showViewerMenu = false; if (item.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }; onRestoreItemFromTrash(item) })
+                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) },
+                                leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = AmoledPalette.Danger) },
+                                onClick = { showViewerMenu = false; if (exoPlayer.isPlaying) exoPlayer.pause(); permanentDeleteItem = item })
+                        }
+                    }
+                }
+            }
+        }
+        if (currentItem?.mediaType == VaultMediaType.PHOTO && showPhotoControls && photoScale <= 1.01f) {
+            Surface(
+                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp),
+                shape = RoundedCornerShape(28.dp),
+                color = AmoledPalette.Chrome.copy(alpha = 0.84f),
+                border = BorderStroke(1.dp, AmoledPalette.Border)
+            ) {
+                Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); infoItem = currentItem }, size = 38.dp) {
+                        Icon(Icons.Default.Info, AppLanguage.text(context, "File details", "تفاصيل الملف"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                    }
+                    AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); renameItem = currentItem }, size = 38.dp) {
+                        Icon(Icons.Default.DriveFileRenameOutline, AppLanguage.text(context, "Rename", "إعادة تسمية"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                    }
+                    if (currentItem?.isTrashed == false) {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onToggleAlbumCover) }, size = 38.dp) {
+                            Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (currentItem?.isAlbumCover == true) AmoledPalette.PinAmber else AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
+                        }
+                        AmoledCircleIconButton(onClick = { if (exoPlayer.isPlaying) exoPlayer.pause(); moveFolderItem = currentItem }, size = 38.dp) {
+                            Icon(Icons.Default.DriveFileMove, AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                    AmoledCircleIconButton(onClick = { val item = currentItem ?: return@AmoledCircleIconButton; exitViewer(); onRestoreItemToDevice(item) }, size = 38.dp) {
+                        Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
+                    }
+                    if (currentItem?.isTrashed == false) {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onMoveItemToTrash) }, size = 38.dp,
+                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
+                            Icon(Icons.Default.Delete, AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
+                        }
+                    } else {
+                        AmoledCircleIconButton(onClick = { currentItem?.let(onRestoreItemFromTrash) }, size = 38.dp) {
+                            Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
+                        }
+                        AmoledCircleIconButton(onClick = { permanentDeleteItem = currentItem }, size = 38.dp,
+                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
+                            Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
+                        }
+                    }
+                }
+            }
+        }
+        infoItem?.let { target ->
+            val details = buildList {
+                if (target.mediaType == VaultMediaType.PHOTO && currentBitmap != null) {
+                    add(AppLanguage.text(context, "Resolution", "الدقة") to "${currentBitmap!!.width} × ${currentBitmap!!.height}")
+                }
+                if (target.mediaType == VaultMediaType.VIDEO) {
+                    if (exoPlayer.videoSize.width > 0 && exoPlayer.videoSize.height > 0) add(AppLanguage.text(context, "Resolution", "الدقة") to "${exoPlayer.videoSize.width} × ${exoPlayer.videoSize.height}")
+                    if (exoPlayer.duration > 0L) {
+                        val totalSeconds = exoPlayer.duration / 1000L
+                        val hours = totalSeconds / 3600L
+                        val minutes = (totalSeconds % 3600L) / 60L
+                        val seconds = totalSeconds % 60L
+                        val duration = if (hours > 0) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
+                            else String.format(Locale.US, "%02d:%02d", minutes, seconds)
+                        add(AppLanguage.text(context, "Duration", "المدة") to duration)
+                    }
+                }
+            }
+            VaultFileInfoDialog(target, dateFormatter, details, onDismiss = { infoItem = null })
+        }
+        renameItem?.let { target ->
+            VaultRenameFileDialog(target, onDismiss = { renameItem = null }, onRename = { name ->
+                onRenameItem(target, name); renameItem = null
+            })
+        }
+        moveFolderItem?.let { target ->
+            VaultMoveFileToFolderDialog(target, subFolders, onDismiss = { moveFolderItem = null }, onSelectFolder = { folder ->
+                if (target.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                onMoveItemToFolder(target, folder); moveFolderItem = null
+            })
+        }
+        permanentDeleteItem?.let { target ->
+            VaultPermanentDeleteConfirmDialog(target.originalName, onDismiss = { permanentDeleteItem = null }, onConfirm = {
+                if (target.mediaType == VaultMediaType.VIDEO) runCatching { exoPlayer.pause(); exoPlayer.stop(); exoPlayer.clearMediaItems() }
+                permanentDeleteItem = null
+                onPermanentDeleteItem(target)
+            })
         }
         if (items.size > 1) {
             Surface(
@@ -2659,7 +2821,7 @@ fun InAppMediaPagerViewer(items: List<VaultFileItem>, initialIndex: Int, onClose
                 border = BorderStroke(1.dp, AmoledPalette.Border)
             ) {
                 Text(
-                    "${pagerState.currentPage + 1} / ${items.size}",
+                    "${(pagerState.currentPage + 1).coerceIn(1, items.size)} / ${items.size}",
                     color = AmoledPalette.TextPrimary,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
