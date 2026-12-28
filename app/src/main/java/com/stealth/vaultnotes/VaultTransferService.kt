@@ -47,7 +47,8 @@ internal data class VaultTransferJournal(
     val sourceUris: List<String> = emptyList(),
     val selectedItems: List<VaultFileItem> = emptyList(),
     val destinationTreeUri: String? = null,
-    val entries: MutableList<VaultTransferEntry> = mutableListOf()
+    val entries: MutableList<VaultTransferEntry> = mutableListOf(),
+    val isDecoy: Boolean = false
 )
 
 private class TransferCountingOutputStream(output: OutputStream) : FilterOutputStream(output) {
@@ -65,6 +66,8 @@ private class TransferCountingOutputStream(output: OutputStream) : FilterOutputS
 object VaultTransferManager {
     private val gson = Gson()
     private const val JOURNAL_PREFIX = "vault_transfer_"
+    private const val DECOY_JOURNAL_PREFIX = "decoy_vault_transfer_"
+    private fun journalPrefix(mode: VaultMode): String = if (mode == VaultMode.DECOY) DECOY_JOURNAL_PREFIX else JOURNAL_PREFIX
 
     fun startImport(
         context: Context,
@@ -116,14 +119,15 @@ object VaultTransferManager {
         // The service is intentionally single-transfer: this keeps one scoped key,
         // one journal, and one foreground lifecycle active at a time.
         if (SecurityCrypto.hasActiveTransfers()) return false
-        val key = try {
-            SecurityCrypto.captureTransferKey(journal.id)
+        val scope = try {
+            SecurityCrypto.captureTransferScope(journal.id)
         } catch (_: Exception) {
             return false
         }
-        val journalFile = journalFile(context, journal.id)
+        val scopedJournal = journal.copy(isDecoy = scope.mode == VaultMode.DECOY)
+        val journalFile = journalFile(context, scopedJournal.id, scope.mode)
         return try {
-            writeJournal(journalFile, journal, key)
+            writeJournal(journalFile, scopedJournal, scope.key)
             val intent = Intent(context, VaultTransferService::class.java)
                 .putExtra(VaultTransferService.EXTRA_TRANSFER_ID, journal.id)
             ContextCompat.startForegroundService(context, intent)
@@ -135,8 +139,8 @@ object VaultTransferManager {
         }
     }
 
-    internal fun journalFile(context: Context, id: String) =
-        File(context.filesDir, JOURNAL_PREFIX + id + ".enc")
+    internal fun journalFile(context: Context, id: String, mode: VaultMode = VaultMode.PRIMARY): File =
+        File(context.filesDir, journalPrefix(mode) + id + ".enc")
 
     internal fun writeJournal(file: File, journal: VaultTransferJournal, key: SecretKey) {
         val encrypted = SecurityCrypto.encryptBytesForTransfer(
@@ -193,28 +197,28 @@ object VaultTransferManager {
      * retry deletion of the original. Incomplete exports are removed from the target.
      */
     fun recoverPending(context: Context) {
-        val key = SecurityCrypto.activeTransferKey()
+        val scope = SecurityCrypto.activeTransferScope()
+        val key = scope.key
+        val prefix = journalPrefix(scope.mode)
         context.filesDir.listFiles()?.filter {
-            it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc.bak")
+            it.name.startsWith(prefix) && it.name.endsWith(".enc.bak")
         }?.forEach { backup ->
-            val journalId = backup.name.removePrefix(JOURNAL_PREFIX).removeSuffix(".enc.bak")
+            val journalId = backup.name.removePrefix(prefix).removeSuffix(".enc.bak")
             if (SecurityCrypto.transferKey(journalId) != null) return@forEach
             val target = File(context.filesDir, backup.name.removeSuffix(".bak"))
             if (!target.exists()) backup.renameTo(target) else backup.delete()
         }
         val journalFiles = context.filesDir.listFiles()?.filter {
-            it.name.startsWith(JOURNAL_PREFIX) && it.name.endsWith(".enc")
+            it.name.startsWith(prefix) && it.name.endsWith(".enc")
         }.orEmpty()
-        val indexFile = File(context.filesDir, "vault_index.enc")
-        val indexBak = File(context.filesDir, "vault_index.enc.bak")
-        val hasIndexOnDisk = indexFile.exists() || indexBak.exists()
+        val hasIndexOnDisk = StorageRepository.hasVaultIndexOnDisk(context, scope.mode)
         val index = if (hasIndexOnDisk) {
-            StorageRepository.loadVaultFilesForTransfer(context, key)
+            StorageRepository.loadVaultFilesForTransfer(context, key, scope.mode)
                 ?: throw IllegalStateException("Vault index could not be read safely")
         } else {
             emptyList()
         }
-        val blobDir = StorageRepository.getVaultBlobDir(context)
+        val blobDir = StorageRepository.getVaultBlobDir(context, scope.mode)
         journalFiles.forEach { file ->
             val journal = try {
                 readJournal(file, key)
@@ -241,7 +245,7 @@ object VaultTransferManager {
                                 }
                             } else {
                                 blobDir.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { candidate ->
-                                    StorageRepository.resolveSafeBlobFile(context, candidate.name)?.let { safe ->
+                                    StorageRepository.resolveSafeBlobFile(context, candidate.name, scope.mode)?.let { safe ->
                                         if (safe.exists() && !safe.delete() && safe.exists()) cleanupComplete = false
                                     }
                                 }
@@ -271,14 +275,14 @@ object VaultTransferManager {
                             }
                             "OUTPUT_COMPLETE" -> {
                                 if (item != null && index.none { it.id == item.id }) {
-                                    StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName)?.let { blob ->
+                                    StorageRepository.resolveSafeBlobFile(context, item.encryptedFileName, scope.mode)?.let { blob ->
                                         if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
                                     }
                                 }
                             }
                             "COMMITTED" -> {
                                 item?.let {
-                                    StorageRepository.resolveSafeBlobFile(context, it.encryptedFileName)?.let { blob ->
+                                    StorageRepository.resolveSafeBlobFile(context, it.encryptedFileName, scope.mode)?.let { blob ->
                                         if (blob.exists() && !blob.delete() && blob.exists()) cleanupComplete = false
                                     }
                                 }
@@ -294,7 +298,7 @@ object VaultTransferManager {
         // Only temporary files belonging to a transfer are eligible for cleanup.
         if (!SecurityCrypto.hasActiveTransfers()) {
             blobDir.listFiles()?.filter { it.name.startsWith("xfer_") && it.name.endsWith(".tmp") }
-                ?.forEach { candidate -> StorageRepository.resolveSafeBlobFile(context, candidate.name)?.delete() }
+                ?.forEach { candidate -> StorageRepository.resolveSafeBlobFile(context, candidate.name, scope.mode)?.delete() }
         }
     }
 
@@ -353,8 +357,8 @@ class VaultTransferService : Service() {
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        val key = SecurityCrypto.transferKey(transferId)
-        if (key == null) {
+        val scope = SecurityCrypto.transferScope(transferId)
+        if (scope == null) {
             SecurityCrypto.finishTransferKey(transferId)
             sendTransferFinished(false, "TRANSFER")
             stopSelf(startId)
@@ -414,13 +418,13 @@ class VaultTransferService : Service() {
             var success = false
             var operation = "TRANSFER"
             try {
-                val file = VaultTransferManager.journalFile(this@VaultTransferService, transferId)
-                val journal = VaultTransferManager.readJournal(file, key)
+                val file = VaultTransferManager.journalFile(this@VaultTransferService, transferId, scope.mode)
+                val journal = VaultTransferManager.readJournal(file, scope.key)
                 operation = journal.operation
                 originalsRemaining = 0
                 success = when (journal.operation) {
-                    "IMPORT" -> runImport(journal, file, key)
-                    "EXPORT" -> runExport(journal, file, key)
+                    "IMPORT" -> runImport(journal, file, scope)
+                    "EXPORT" -> runExport(journal, file, scope)
                     else -> false
                 }
                 if (success) file.delete()
@@ -443,11 +447,12 @@ class VaultTransferService : Service() {
     private fun runImport(
         journal: VaultTransferJournal,
         journalFile: File,
-        key: SecretKey
+        scope: TransferSessionScope
     ): Boolean {
+        val key = scope.key
         // Read once before touching sources. A corrupt/unreadable index must never
         // be replaced by a newly constructed partial list.
-        StorageRepository.loadVaultFilesForTransfer(this, key)
+        StorageRepository.loadVaultFilesForTransfer(this, key, scope.mode)
             ?: throw IllegalStateException("Vault index is unreadable")
         val type = VaultMediaType.valueOf(journal.mediaType ?: return false)
         var completed = 0
@@ -462,7 +467,7 @@ class VaultTransferService : Service() {
                 return@entryLoop
             }
             val item = SecurityCrypto.importAndMoveFileViaSAF(
-                this, uri, type, journal.subFolder ?: "General", prefix
+                this, uri, type, journal.subFolder ?: "General", prefix, scope.mode
             ) ?: run {
                 updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
@@ -470,11 +475,11 @@ class VaultTransferService : Service() {
 
             // Merge into the latest index under StorageRepository's shared lock so
             // a concurrent app lifecycle transition cannot overwrite unrelated rows.
-            val saved = StorageRepository.updateVaultFilesForTransfer(this, key) { current ->
+            val saved = StorageRepository.updateVaultFilesForTransfer(this, key, scope.mode) { current ->
                 current.toMutableList().apply { add(item) }
             }
             if (!saved) {
-                StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)?.delete()
+                StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)?.delete()
                 updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
@@ -496,11 +501,12 @@ class VaultTransferService : Service() {
     private fun runExport(
         journal: VaultTransferJournal,
         journalFile: File,
-        key: SecretKey
+        scope: TransferSessionScope
     ): Boolean {
+        val key = scope.key
         val destinationUri = journal.destinationTreeUri?.let(Uri::parse) ?: return false
         val destination = DocumentFile.fromTreeUri(this, destinationUri) ?: return false
-        var latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key)
+        var latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key, scope.mode)
             ?: throw IllegalStateException("Vault index is unreadable")
         var completed = 0
         journal.entries.forEachIndexed { index, entry ->
@@ -509,7 +515,7 @@ class VaultTransferService : Service() {
                 return@forEachIndexed
             }
             if (latestIndex.none { it.id == item.id }) {
-                val orphanBlob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                val orphanBlob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)
                 if (orphanBlob != null && orphanBlob.exists() && !orphanBlob.delete() && orphanBlob.exists()) {
                     entry.state = "OUTPUT_COMPLETE"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
@@ -537,8 +543,8 @@ class VaultTransferService : Service() {
                 val output = contentResolver.openOutputStream(created.uri)
                     ?: throw IllegalStateException("Unable to open destination")
                 val counted = TransferCountingOutputStream(output)
-                counted.use { SecurityCrypto.restoreFileToOutputStreamForTransfer(this, item, it, key) }
-                val sourceFile = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                counted.use { SecurityCrypto.restoreFileToOutputStreamForTransfer(this, item, it, key, scope.mode) }
+                val sourceFile = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)
                     ?: throw IllegalArgumentException("Unsafe vault blob filename")
                 if (item.isEncrypted == false) {
                     check(counted.bytesWritten == sourceFile.length()) { "Exported file size does not match the plaintext blob" }
@@ -593,11 +599,11 @@ class VaultTransferService : Service() {
 
                 // Remove only this selected item, merging against the latest index.
                 // The blob is deleted only after the index commit succeeds.
-                val indexSaved = StorageRepository.updateVaultFilesForTransfer(this, key) { current ->
+                val indexSaved = StorageRepository.updateVaultFilesForTransfer(this, key, scope.mode) { current ->
                     current.filterNot { it.id == item.id }
                 }
                 if (indexSaved) {
-                    val blob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName)
+                    val blob = StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)
                     if (blob != null && blob.exists() && !blob.delete() && blob.exists()) {
                         entry.state = "OUTPUT_COMPLETE"
                         VaultTransferManager.writeJournal(journalFile, journal, key)
