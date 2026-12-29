@@ -2,6 +2,7 @@ package com.stealth.vaultnotes
 
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -14,8 +15,11 @@ import android.util.Log
 import android.os.Handler
 import android.os.Looper
 import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.webkit.JavascriptInterface
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
@@ -68,6 +72,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
@@ -85,24 +90,67 @@ private fun EditorToolbarPillButton(
         .padding(horizontal = horizontalPadding), contentAlignment = Alignment.Center, content = content)
 }
 
-private val EDITOR_WORD_SPLIT_REGEX = "\\s+".toRegex()
+private val DANGEROUS_TAGS = listOf("script", "style", "iframe", "object", "embed", "meta", "base")
+private val DANGEROUS_TAG_PAIR_REGEXES = DANGEROUS_TAGS.associateWith { tag ->
+    Regex("""(?is)<$tag\b[^>]*>.*?</$tag\s*>""")
+}
+private val DANGEROUS_TAG_SINGLE_REGEXES = DANGEROUS_TAGS.associateWith { tag ->
+    Regex("""(?is)</?$tag\b[^>]*?/?>""")
+}
+private val EVENT_HANDLER_REGEX = Regex("""(?is)([\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
+private val DANGEROUS_QUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^"']*\2""")
+private val DANGEROUS_UNQUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^\s>]*""")
+private val SCRIPT_STYLE_STRIP_REGEX = Regex("(?is)<(script|style)[^>]*>.*?</\\1>")
+private val HTML_TAG_STRIP_REGEX = Regex("(?is)<[^>]*>")
+private val EMBEDDED_CONTENT_REGEX = Regex("(?is)<(img|video|audio|iframe|object|embed|svg|canvas)\\b")
+private val NOTE_BASE_URL_SAFE_CHARS = Regex("[^A-Za-z0-9._-]")
 
-private fun sanitizeEditorHtml(raw: String): String {
+internal fun buildNoteBaseUrl(noteId: String): String {
+    val safeId = NOTE_BASE_URL_SAFE_CHARS.replace(noteId.trim(), "_").ifBlank { "note" }
+    return "https://note.local/$safeId/"
+}
+
+internal fun hasMeaningfulHtmlOrText(html: String, plainText: String): Boolean {
+    if (plainText.isNotBlank()) return true
+    if (html.isBlank()) return false
+    if (EMBEDDED_CONTENT_REGEX.containsMatchIn(html)) return true
+    val htmlText = html
+        .replace(SCRIPT_STYLE_STRIP_REGEX, " ")
+        .replace(HTML_TAG_STRIP_REGEX, " ")
+        .replace("&nbsp;", " ")
+        .replace("&#160;", " ")
+        .trim()
+    return htmlText.isNotBlank()
+}
+
+internal fun sanitizeEditorHtml(raw: String): String {
+    if (raw.isEmpty()) return ""
     var safe = raw
-    val dangerousTags = listOf("script", "style", "iframe", "object", "embed", "meta", "base")
-    var pass = 0
-    while (pass < 5) {
-        val previous = safe
-        dangerousTags.forEach { tag ->
-            safe = safe.replace(Regex("""(?is)<$tag\b[^>]*>.*?</$tag\s*>"""), " ")
-            safe = safe.replace(Regex("""(?is)</?$tag\b[^>]*?/?>"""), " ")
+    if (safe.contains('<')) {
+        var pass = 0
+        while (pass < 5) {
+            val previous = safe
+            DANGEROUS_TAGS.forEach { tag ->
+                if (safe.contains("<$tag", ignoreCase = true) || safe.contains("</$tag", ignoreCase = true)) {
+                    safe = safe.replace(DANGEROUS_TAG_PAIR_REGEXES.getValue(tag), " ")
+                    safe = safe.replace(DANGEROUS_TAG_SINGLE_REGEXES.getValue(tag), " ")
+                }
+            }
+            pass++
+            if (safe == previous) break
         }
-        pass++
-        if (safe == previous) break
     }
-    safe = safe.replace(Regex("""(?is)([\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)"""), " ")
-    safe = safe.replace(Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^"']*\2"""), "$1=\"#\"")
-    return safe.replace(Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^\s>]*"""), "$1=\"#\"")
+    if (safe.contains('=')) {
+        safe = safe.replace(EVENT_HANDLER_REGEX, " ")
+        if (safe.contains("javascript:", ignoreCase = true) ||
+            safe.contains("vbscript:", ignoreCase = true) ||
+            safe.contains("data", ignoreCase = true)
+        ) {
+            safe = safe.replace(DANGEROUS_QUOTED_URI_REGEX, "$1=\"#\"")
+            safe = safe.replace(DANGEROUS_UNQUOTED_URI_REGEX, "$1=\"#\"")
+        }
+    }
+    return safe
 }
 
 private fun formatReadingTime(context: Context, seconds: Int): String {
@@ -134,8 +182,9 @@ fun NoteEditorScreen(
     val saveMutex = remember(note.id) { Mutex() }
 
     var title by remember(note.id) { mutableStateOf(note.title) }
-    var htmlContent by remember(note.id) { mutableStateOf(note.htmlContent) }
-    var plainText by remember(note.id) { mutableStateOf(note.plainTextPreview) }
+    var wordCount by remember(note.id) { mutableIntStateOf(countWordsFast(note.plainTextPreview)) }
+    var charCount by remember(note.id) { mutableIntStateOf(note.plainTextPreview.length) }
+    var hasBodyContent by remember(note.id) { mutableStateOf(hasMeaningfulHtmlOrText(note.htmlContent, note.plainTextPreview)) }
     var isPinned by remember(note.id) { mutableStateOf(note.isPinned) }
     var fontSizeLevel by remember(note.id) { mutableIntStateOf(3) } // 1 (min) to 7 (max)
     var showColorPickerForText by remember(note.id) { mutableStateOf(false) }
@@ -152,13 +201,16 @@ fun NoteEditorScreen(
     var isNumberedListActive by remember(note.id) { mutableStateOf(false) }
     var isChecklistActive by remember(note.id) { mutableStateOf(false) }
     var isSaving by remember(note.id) { mutableStateOf(false) }
-    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val mainHandler = remember(note.id) { Handler(Looper.getMainLooper()) }
 
     var hasBeenPersisted by remember(note.id) { mutableStateOf(!discardIfEmpty) }
 
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var webViewRef by remember(note.id) { mutableStateOf<WebView?>(null) }
+    val initialSafeHtml = remember(note.id) { sanitizeEditorHtml(note.htmlContent) }
     val latestHtml = remember(note.id) { AtomicReference(note.htmlContent) }
     val latestPlainText = remember(note.id) { AtomicReference(note.plainTextPreview) }
+    val isDisposed = remember(note.id) { AtomicBoolean(false) }
+    val isWebViewDestroyed = remember(note.id) { AtomicBoolean(false) }
 
     fun encodeBitmapToBase64AndInsert(bmp: Bitmap) {
         scope.launch {
@@ -287,20 +339,32 @@ fun NoteEditorScreen(
         updatedAt = System.currentTimeMillis()
     )
 
-    fun hasMeaningfulContent(): Boolean {
-        val currentHtml = latestHtml.get().ifBlank { htmlContent }
-        val htmlText = currentHtml
-            .replace(Regex("(?is)<(script|style)[^>]*>.*?</\\1>"), " ")
-            .replace(Regex("(?is)<[^>]*>"), " ")
-            .replace("&nbsp;", " ")
-            .replace("&#160;", " ")
-            .trim()
-        val hasEmbeddedContent = Regex("(?is)<(img|video|audio|iframe|object|embed|svg|canvas)\\b")
-            .containsMatchIn(currentHtml)
-        return title.isNotBlank() ||
-            plainText.isNotBlank() ||
-            htmlText.isNotBlank() ||
-            hasEmbeddedContent
+    fun hasMeaningfulContent(): Boolean =
+        title.isNotBlank() ||
+            hasBodyContent ||
+            hasMeaningfulHtmlOrText(latestHtml.get(), latestPlainText.get())
+
+    fun cleanupWebView(target: WebView? = webViewRef) {
+        isDisposed.set(true)
+        mainHandler.removeCallbacksAndMessages(null)
+        val view = target ?: return
+        if (!isWebViewDestroyed.compareAndSet(false, true)) return
+        runCatching {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+        runCatching { view.clearFocus() }
+        runCatching { view.stopLoading() }
+        runCatching { view.removeJavascriptInterface("AndroidBridge") }
+        runCatching { view.loadUrl("about:blank") }
+        runCatching { view.clearHistory() }
+        runCatching { view.clearFormData() }
+        runCatching { view.removeAllViews() }
+        runCatching { (view.parent as? ViewGroup)?.removeView(view) }
+        runCatching { view.destroy() }
+        if (webViewRef === view) {
+            webViewRef = null
+        }
     }
 
     fun persistAndExitAfterFlush() {
@@ -335,21 +399,21 @@ fun NoteEditorScreen(
             }
         }
         val editorView = webViewRef
-        if (editorView == null) persist()
+        if (editorView == null || isDisposed.get()) persist()
         else editorView.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges(); true;") { persist() }
     }
     fun saveAndExit() {
         if (isSaving) return
         isSaving = true
         val editorView = webViewRef
-        if (editorView == null) persistAndExitAfterFlush()
+        if (editorView == null || isDisposed.get()) persistAndExitAfterFlush()
         else editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistAndExitAfterFlush() }
     }
 
 
     fun launchPdfExport() {
         val editorView = webViewRef
-        if (editorView == null) {
+        if (editorView == null || isDisposed.get()) {
             Toast.makeText(context, AppLanguage.text(context, "The editor is not ready for PDF export.", "المحرر غير جاهز لتصدير PDF."), Toast.LENGTH_SHORT).show()
             return
         }
@@ -432,10 +496,7 @@ fun NoteEditorScreen(
 
     DisposableEffect(note.id) {
         onDispose {
-            mainHandler.removeCallbacksAndMessages(null)
-            webViewRef?.removeJavascriptInterface("AndroidBridge")
-            webViewRef?.destroy()
-            webViewRef = null
+            cleanupWebView(webViewRef)
         }
     }
 
@@ -443,7 +504,7 @@ fun NoteEditorScreen(
     // opening a file picker or leaving the app). This is especially important
     // because the vault locks and removes its editor when sent to the background.
     val saveDraftOnPause by rememberUpdatedState {
-        if (isSaving || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
+        if (isSaving || isDisposed.get() || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
         val persistDraft: () -> Unit = {
             if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
                 activity.lifecycleScope.launch(NonCancellable) {
@@ -461,7 +522,7 @@ fun NoteEditorScreen(
             }
         }
         val editorView = webViewRef
-        if (editorView != null) editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistDraft() }
+        if (editorView != null && !isDisposed.get()) editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistDraft() }
         else persistDraft()
     }
     DisposableEffect(activity, note.id) {
@@ -476,11 +537,6 @@ fun NoteEditorScreen(
         onDispose { activity.lifecycle.removeObserver(observer) }
     }
 
-    val wordCount = remember(plainText) {
-        val clean = plainText.trim()
-        if (clean.isEmpty()) 0 else clean.split(EDITOR_WORD_SPLIT_REGEX).size
-    }
-    val charCount = remember(plainText) { plainText.length }
     val readingTimeSec = remember(wordCount) {
         if (wordCount == 0) 0 else ((wordCount / 200.0) * 60).toInt().coerceAtLeast(1)
     }
@@ -717,17 +773,27 @@ fun NoteEditorScreen(
             key(note.id) {
                 AndroidView(
                 modifier = Modifier.fillMaxSize(),
+                onRelease = { view -> cleanupWebView(view) },
                 factory = { ctx ->
                     WebView(activity).apply {
                         isFocusable = true
                         isFocusableInTouchMode = true
+                        importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
+                        overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                        isVerticalScrollBarEnabled = true
+                        isHorizontalScrollBarEnabled = false
                         settings.javaScriptEnabled = true
                         settings.domStorageEnabled = false
                         settings.allowFileAccess = false
                         settings.allowContentAccess = false
                         settings.blockNetworkLoads = true
                         settings.blockNetworkImage = true
+                        settings.cacheMode = WebSettings.LOAD_NO_CACHE
+                        @Suppress("DEPRECATION")
+                        settings.saveFormData = false
                         setBackgroundColor(android.graphics.Color.BLACK)
+                        clearHistory()
+                        clearFormData()
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
                             @Suppress("DEPRECATION")
@@ -737,18 +803,66 @@ fun NoteEditorScreen(
                         val editorWebView = this
                         addJavascriptInterface(object {
                             @JavascriptInterface
-                            fun onContentChanged(html: String, text: String) {
+                            fun getInitialHtml(): String {
+                                if (isDisposed.get()) return ""
+                                return initialSafeHtml
+                            }
+
+                            @JavascriptInterface
+                            fun getClipboardPlainText(): String {
+                                if (isDisposed.get()) return ""
+                                return try {
+                                    val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        ?: return ""
+                                    val clip = clipboard.primaryClip ?: return ""
+                                    if (clip.itemCount <= 0) return ""
+                                    val sb = StringBuilder()
+                                    for (i in 0 until clip.itemCount) {
+                                        val coerced = clip.getItemAt(i)?.coerceToText(ctx)
+                                        if (!coerced.isNullOrEmpty()) {
+                                            if (sb.isNotEmpty()) sb.append('\n')
+                                            sb.append(coerced)
+                                        }
+                                    }
+                                    sb.toString()
+                                } catch (_: Exception) {
+                                    ""
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onStatsChanged(words: Int, chars: Int, hasContent: Boolean) {
+                                if (isDisposed.get()) return
+                                mainHandler.post {
+                                    if (isDisposed.get()) return@post
+                                    val safeWords = words.coerceAtLeast(0)
+                                    val safeChars = chars.coerceAtLeast(0)
+                                    if (wordCount != safeWords) wordCount = safeWords
+                                    if (charCount != safeChars) charCount = safeChars
+                                    if (hasBodyContent != hasContent) hasBodyContent = hasContent
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun onContentChanged(html: String, text: String, words: Int, chars: Int, hasContent: Boolean) {
+                                if (isDisposed.get()) return
                                 latestHtml.set(html)
                                 latestPlainText.set(text)
                                 mainHandler.post {
-                                    htmlContent = html
-                                    plainText = text
+                                    if (isDisposed.get()) return@post
+                                    val safeWords = words.coerceAtLeast(0)
+                                    val safeChars = chars.coerceAtLeast(0)
+                                    if (wordCount != safeWords) wordCount = safeWords
+                                    if (charCount != safeChars) charCount = safeChars
+                                    if (hasBodyContent != hasContent) hasBodyContent = hasContent
                                 }
                             }
 
                             @JavascriptInterface
                             fun onFormattingStateChanged(bold: Boolean, italic: Boolean, underline: Boolean, strikeThrough: Boolean, bulletList: Boolean, numberedList: Boolean, checklist: Boolean, align: String, fontSize: Int) {
+                                if (isDisposed.get()) return
                                 mainHandler.post {
+                                    if (isDisposed.get()) return@post
                                     isBoldActive = bold
                                     isItalicActive = italic
                                     isUnderlineActive = underline
@@ -763,7 +877,9 @@ fun NoteEditorScreen(
 
                             @JavascriptInterface
                             fun requestKeyboard() {
+                                if (isDisposed.get()) return
                                 mainHandler.post {
+                                    if (isDisposed.get()) return@post
                                     editorWebView.requestFocus()
                                     val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
                                     imm.showSoftInput(editorWebView, InputMethodManager.SHOW_IMPLICIT)
@@ -771,18 +887,22 @@ fun NoteEditorScreen(
                             }
                         }, "AndroidBridge")
 
-                        val initialBase64 = Base64.encodeToString(
-                            sanitizeEditorHtml(note.htmlContent).toByteArray(Charsets.UTF_8),
-                            Base64.NO_WRAP
-                        )
-
                         val editorHtml = """
                             <!DOCTYPE html>
                             <html dir="$textDirection">
                             <head>
                             <meta name="viewport" content="width=device-width, initial-scale=1.0">
                             <style>
-                                html, body {
+                                * { box-sizing: border-box; }
+                                html {
+                                    margin: 0;
+                                    padding: 0;
+                                    height: 100%;
+                                    background-color: #000000;
+                                }
+                                body {
+                                    margin: 0;
+                                    padding: 16px;
                                     min-height: 100%;
                                     background-color: #000000;
                                     color: #F4F7FA;
@@ -790,15 +910,21 @@ fun NoteEditorScreen(
                                     line-height: 1.6;
                                     font-family: sans-serif;
                                     font-size: 16px;
-                                    padding: 16px;
-                                    margin: 0;
-                                    min-height: 90vh;
                                     outline: none;
+                                    overflow-x: hidden;
+                                    -webkit-overflow-scrolling: touch;
+                                }
+                                #editor {
+                                    min-height: calc(100vh - 32px);
+                                    outline: none;
+                                    overflow-wrap: break-word;
+                                    word-break: break-word;
                                 }
                                 ::selection { background: rgba(56, 189, 248, 0.28); }
                                 ul, ol { padding-inline-start: 22px; margin: 6px 0; }
                                 img {
                                     max-width: 100%;
+                                    height: auto;
                                     border-radius: 8px;
                                     margin: 8px 0;
                                 }
@@ -830,25 +956,88 @@ fun NoteEditorScreen(
                             </style>
                             </head>
                             <body>
-                            <div id="editor" dir="$textDirection" contenteditable="true" style="min-height:85vh; outline:none; direction:$textDirection;"></div>
+                            <div id="editor" dir="$textDirection" contenteditable="true" style="direction:$textDirection;"></div>
                             <script>
                                 const editor = document.getElementById('editor');
+                                editor.innerHTML = (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getInitialHtml === 'function')
+                                    ? (AndroidBridge.getInitialHtml() || "")
+                                    : "";
 
-                                function decodeBase64Utf8(base64) {
-                                    try {
-                                        if (!base64) return "";
-                                        const binary = atob(base64);
-                                        const bytes = new Uint8Array(binary.length);
-                                        for (let i = 0; i < binary.length; i++) {
-                                            bytes[i] = binary.charCodeAt(i);
+                                const BLOCK_TAGS = {
+                                    DIV: 1, P: 1, LI: 1, UL: 1, OL: 1, BLOCKQUOTE: 1, PRE: 1,
+                                    H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1, TR: 1, SECTION: 1, ARTICLE: 1
+                                };
+
+                                function extractPlainText(root) {
+                                    const parts = [];
+                                    let lastWasNewline = true;
+                                    function walk(node) {
+                                        const type = node.nodeType;
+                                        if (type === Node.TEXT_NODE) {
+                                            const val = node.nodeValue;
+                                            if (val) {
+                                                parts.push(val);
+                                                lastWasNewline = val.charCodeAt(val.length - 1) === 10;
+                                            }
+                                            return;
                                         }
-                                        return new TextDecoder('utf-8').decode(bytes);
-                                    } catch (e) {
-                                        return "";
+                                        if (type !== Node.ELEMENT_NODE) return;
+                                        const tag = node.tagName;
+                                        if (tag === "SCRIPT" || tag === "STYLE") return;
+                                        if (tag === "BR") {
+                                            parts.push("\n");
+                                            lastWasNewline = true;
+                                            return;
+                                        }
+                                        const isBlock = !!BLOCK_TAGS[tag];
+                                        if (isBlock && !lastWasNewline && parts.length > 0) {
+                                            parts.push("\n");
+                                            lastWasNewline = true;
+                                        }
+                                        const children = node.childNodes;
+                                        if (isBlock && children.length === 1 && children[0].nodeType === Node.ELEMENT_NODE && children[0].tagName === "BR") {
+                                            if (!lastWasNewline) parts.push("\n");
+                                            parts.push("\n");
+                                            lastWasNewline = true;
+                                            return;
+                                        }
+                                        for (let i = 0; i < children.length; i++) {
+                                            walk(children[i]);
+                                        }
+                                        if (isBlock && !lastWasNewline && parts.length > 0) {
+                                            parts.push("\n");
+                                            lastWasNewline = true;
+                                        }
                                     }
+                                    const children = root.childNodes;
+                                    for (let i = 0; i < children.length; i++) {
+                                        walk(children[i]);
+                                    }
+                                    let result = parts.join("");
+                                    if (result.endsWith("\n")) result = result.slice(0, -1);
+                                    return result;
                                 }
 
-                                editor.innerHTML = decodeBase64Utf8('$initialBase64');
+                                function countWordsFast(text) {
+                                    if (!text) return 0;
+                                    let count = 0;
+                                    let inWord = false;
+                                    for (let i = 0; i < text.length; i++) {
+                                        const ch = text.charCodeAt(i);
+                                        const isWs = ch <= 32 || ch === 160 || (ch >= 0x2000 && ch <= 0x200B) || ch === 0x3000 || ch === 0xFEFF;
+                                        if (isWs) {
+                                            inWord = false;
+                                        } else if (!inWord) {
+                                            inWord = true;
+                                            count++;
+                                        }
+                                    }
+                                    return count;
+                                }
+
+                                function hasEmbeddedMedia() {
+                                    return !!editor.querySelector("img, video, audio, svg, canvas");
+                                }
 
                                 function getTodoCheckbox(task) {
                                     return task ? task.querySelector("input[type='checkbox']") : null;
@@ -888,7 +1077,9 @@ fun NoteEditorScreen(
                                 }
 
                                 function normalizeTodoTasks() {
-                                    editor.querySelectorAll(".todo-item").forEach(function(task) {
+                                    const tasks = editor.getElementsByClassName("todo-item");
+                                    if (tasks.length === 0) return;
+                                    Array.from(tasks).forEach(function(task) {
                                         const checkbox = getTodoCheckbox(task);
                                         const label = getTodoLabel(task);
                                         if (!checkbox) {
@@ -906,31 +1097,35 @@ fun NoteEditorScreen(
                                     });
                                 }
 
-                                function serializeEditorHtml() {
-                                    const copy = editor.cloneNode(true);
-                                    const liveTasks = editor.querySelectorAll(".todo-item");
-                                    const savedTasks = copy.querySelectorAll(".todo-item");
-
-                                    savedTasks.forEach(function(task, index) {
-                                        const liveTask = liveTasks[index];
-                                        const liveCheckbox = liveTask ? getTodoCheckbox(liveTask) : null;
-                                        const savedCheckbox = getTodoCheckbox(task);
-                                        const savedLabel = getTodoLabel(task);
-                                        if (liveCheckbox && savedCheckbox) {
-                                            if (liveCheckbox.checked) savedCheckbox.setAttribute("checked", "");
-                                            else savedCheckbox.removeAttribute("checked");
-                                            if (savedLabel) {
-                                                savedLabel.style.textDecoration =
-                                                    liveCheckbox.checked ? "line-through" : "none";
-                                            }
+                                function syncAllTodoCheckboxAttributes() {
+                                    const tasks = editor.getElementsByClassName("todo-item");
+                                    for (let i = 0; i < tasks.length; i++) {
+                                        const task = tasks[i];
+                                        const checkbox = getTodoCheckbox(task);
+                                        const label = getTodoLabel(task);
+                                        if (!checkbox) continue;
+                                        if (checkbox.checked) checkbox.setAttribute("checked", "");
+                                        else checkbox.removeAttribute("checked");
+                                        if (label) {
+                                            label.style.textDecoration = checkbox.checked ? "line-through" : "none";
                                         }
-                                    });
-                                    return copy.innerHTML;
+                                    }
                                 }
 
-                                let editorChangeTimer = null;
+                                function serializeEditorHtml() {
+                                    syncAllTodoCheckboxAttributes();
+                                    return editor.innerHTML;
+                                }
+
+                                let editorSyncTimer = null;
+                                let statsTimer = null;
+                                let formattingSyncTimer = null;
+                                let scrollIdleTimer = null;
+                                let isScrolling = false;
                                 let savedSelectionRange = null;
                                 let pendingFontSize = null;
+                                let editorDirty = false;
+
                                 function saveCurrentSelection() {
                                     const selection = window.getSelection();
                                     if (!selection || selection.rangeCount === 0) return;
@@ -952,17 +1147,48 @@ fun NoteEditorScreen(
                                         if (selection) { selection.removeAllRanges(); selection.addRange(range); }
                                     }
                                 }
-                                function notifyEditorChanged(debounce) {
-                                    if (debounce) {
-                                        if (editorChangeTimer !== null) clearTimeout(editorChangeTimer);
-                                        editorChangeTimer = setTimeout(function() { notifyEditorChanged(false); }, 180);
+                                function pushStatsOnly() {
+                                    if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+                                    const text = extractPlainText(editor);
+                                    const words = countWordsFast(text);
+                                    const hasContent = words > 0 || text.trim().length > 0 || hasEmbeddedMedia();
+                                    AndroidBridge.onStatsChanged(words, text.length, hasContent);
+                                }
+                                function scheduleStatsUpdate(immediate) {
+                                    if (immediate) {
+                                        pushStatsOnly();
                                         return;
                                     }
-                                    if (editorChangeTimer !== null) { clearTimeout(editorChangeTimer); editorChangeTimer = null; }
-                                    AndroidBridge.onContentChanged(serializeEditorHtml(), editor.innerText || editor.textContent || "");
+                                    if (statsTimer !== null) clearTimeout(statsTimer);
+                                    statsTimer = setTimeout(pushStatsOnly, 260);
                                 }
-                                function flushEditorChanges() { notifyEditorChanged(false); }
+                                function scheduleEditorSync(delayMs) {
+                                    editorDirty = true;
+                                    if (editorSyncTimer !== null) clearTimeout(editorSyncTimer);
+                                    editorSyncTimer = setTimeout(function() {
+                                        editorSyncTimer = null;
+                                        notifyEditorChanged(false);
+                                    }, delayMs);
+                                }
+                                function notifyEditorChanged(debounce) {
+                                    if (debounce) {
+                                        scheduleStatsUpdate(false);
+                                        scheduleEditorSync(1200);
+                                        return;
+                                    }
+                                    if (editorSyncTimer !== null) { clearTimeout(editorSyncTimer); editorSyncTimer = null; }
+                                    if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
+                                    editorDirty = false;
+                                    const plain = extractPlainText(editor);
+                                    const words = countWordsFast(plain);
+                                    const hasContent = words > 0 || plain.trim().length > 0 || hasEmbeddedMedia();
+                                    AndroidBridge.onContentChanged(serializeEditorHtml(), plain, words, plain.length, hasContent);
+                                }
+                                function flushEditorChanges() {
+                                    notifyEditorChanged(false);
+                                }
                                 function syncFormattingState(fromFontSizeAction) {
+                                    if (isScrolling && !fromFontSizeAction) return;
                                     const parsed = parseInt(document.queryCommandValue('fontSize'), 10);
                                     const sel = window.getSelection();
                                     const isCollapsed = !sel || sel.rangeCount === 0 || sel.isCollapsed;
@@ -983,16 +1209,235 @@ fun NoteEditorScreen(
                                         !!getCurrentTodoLabel(), align, reportedSize
                                     );
                                 }
-                                let formattingSyncTimer = null;
+                                function scheduleFormattingSync(delayMs) {
+                                    if (formattingSyncTimer !== null) clearTimeout(formattingSyncTimer);
+                                    formattingSyncTimer = setTimeout(function() {
+                                        formattingSyncTimer = null;
+                                        syncFormattingState();
+                                    }, delayMs === undefined ? 100 : delayMs);
+                                }
+
+                                window.addEventListener('scroll', function() {
+                                    isScrolling = true;
+                                    if (scrollIdleTimer !== null) clearTimeout(scrollIdleTimer);
+                                    scrollIdleTimer = setTimeout(function() {
+                                        isScrolling = false;
+                                        scrollIdleTimer = null;
+                                    }, 180);
+                                }, { passive: true });
+
                                 document.addEventListener('selectionchange', function() {
                                     saveCurrentSelection();
-                                    if (formattingSyncTimer !== null) clearTimeout(formattingSyncTimer);
-                                    formattingSyncTimer = setTimeout(function() { formattingSyncTimer = null; syncFormattingState(); }, 80);
+                                    if (!isScrolling) scheduleFormattingSync(100);
                                 });
-                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { editor.addEventListener(name, saveCurrentSelection); });
-                                ['keyup', 'mouseup', 'touchend'].forEach(function(name) { document.addEventListener(name, saveCurrentSelection); });
-                                window.addEventListener('blur', function() { saveCurrentSelection(); flushEditorChanges(); });
-                                document.addEventListener('visibilitychange', function() { if (document.hidden) flushEditorChanges(); });
+                                document.addEventListener('keyup', saveCurrentSelection, { passive: true });
+                                document.addEventListener('mouseup', saveCurrentSelection, { passive: true });
+                                document.addEventListener('touchend', saveCurrentSelection, { passive: true });
+                                window.addEventListener('blur', function() {
+                                    saveCurrentSelection();
+                                    if (editorDirty) flushEditorChanges();
+                                });
+                                document.addEventListener('visibilitychange', function() {
+                                    if (document.hidden && editorDirty) flushEditorChanges();
+                                });
+
+                                function normalizeLineEndings(str) {
+                                    return String(str || "").replace(/\r\n?/g, "\n");
+                                }
+
+                                function placeCaretAfterNode(node) {
+                                    if (!node) return;
+                                    const selection = window.getSelection();
+                                    if (!selection) return;
+                                    const afterRange = document.createRange();
+                                    if (node.nodeType === Node.TEXT_NODE) {
+                                        afterRange.setStart(node, node.length);
+                                    } else {
+                                        afterRange.selectNodeContents(node);
+                                    }
+                                    afterRange.collapse(false);
+                                    selection.removeAllRanges();
+                                    selection.addRange(afterRange);
+                                }
+
+                                function insertPlainTextAtSelection(rawText) {
+                                    ensureEditorFocus();
+                                    const normalized = normalizeLineEndings(rawText);
+                                    if (!normalized) return;
+
+                                    if (normalized.length <= 3000) {
+                                        const ok = document.execCommand('insertText', false, normalized);
+                                        if (ok) return;
+                                    }
+
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0) return;
+                                    let range = selection.getRangeAt(0);
+                                    if (!editor.contains(range.commonAncestorContainer)) {
+                                        range = document.createRange();
+                                        range.selectNodeContents(editor);
+                                        range.collapse(false);
+                                    }
+                                    range.deleteContents();
+                                    range.collapse(true);
+
+                                    const lines = normalized.split("\n");
+                                    if (lines.length === 1) {
+                                        const tn = document.createTextNode(lines[0]);
+                                        range.insertNode(tn);
+                                        placeCaretAfterNode(tn);
+                                        return;
+                                    }
+
+                                    const insideSpecial = !!getCurrentTodoLabel() || (function() {
+                                        let node = range.startContainer;
+                                        if (node && node.nodeType === Node.TEXT_NODE) node = node.parentElement;
+                                        return !!(node && node.closest && node.closest('li, pre, blockquote'));
+                                    })();
+
+                                    if (insideSpecial) {
+                                        const frag = document.createDocumentFragment();
+                                        let lastNode = null;
+                                        for (let i = 0; i < lines.length; i++) {
+                                            if (i > 0) {
+                                                const br = document.createElement("br");
+                                                frag.appendChild(br);
+                                                lastNode = br;
+                                            }
+                                            if (lines[i].length > 0) {
+                                                const tn = document.createTextNode(lines[i]);
+                                                frag.appendChild(tn);
+                                                lastNode = tn;
+                                            }
+                                        }
+                                        range.insertNode(frag);
+                                        placeCaretAfterNode(lastNode);
+                                        return;
+                                    }
+
+                                    let topBlock = range.startContainer;
+                                    while (topBlock && topBlock !== editor && topBlock.parentNode !== editor) {
+                                        topBlock = topBlock.parentNode;
+                                    }
+
+                                    if (topBlock && topBlock !== editor && topBlock.nodeType === Node.ELEMENT_NODE &&
+                                        (topBlock.tagName === "DIV" || topBlock.tagName === "P")) {
+                                        const tailRange = document.createRange();
+                                        tailRange.setStart(range.startContainer, range.startOffset);
+                                        tailRange.setEnd(topBlock, topBlock.childNodes.length);
+                                        const tailFragment = tailRange.extractContents();
+
+                                        if (topBlock.childNodes.length === 1 &&
+                                            topBlock.firstChild.nodeType === Node.ELEMENT_NODE &&
+                                            topBlock.firstChild.tagName === "BR") {
+                                            topBlock.removeChild(topBlock.firstChild);
+                                        }
+                                        if (lines[0].length > 0) {
+                                            topBlock.appendChild(document.createTextNode(lines[0]));
+                                        } else if (topBlock.childNodes.length === 0) {
+                                            topBlock.appendChild(document.createElement("br"));
+                                        }
+
+                                        const frag = document.createDocumentFragment();
+                                        let lastDiv = topBlock;
+                                        let caretAnchor = null;
+                                        for (let i = 1; i < lines.length; i++) {
+                                            const div = document.createElement("div");
+                                            if (lines[i].length > 0) {
+                                                const tn = document.createTextNode(lines[i]);
+                                                div.appendChild(tn);
+                                                if (i === lines.length - 1) caretAnchor = tn;
+                                            } else if (i < lines.length - 1) {
+                                                div.appendChild(document.createElement("br"));
+                                            }
+                                            frag.appendChild(div);
+                                            lastDiv = div;
+                                        }
+
+                                        const hasTail = tailFragment.childNodes.length > 0 &&
+                                            !(tailFragment.childNodes.length === 1 &&
+                                              tailFragment.firstChild.nodeType === Node.ELEMENT_NODE &&
+                                              tailFragment.firstChild.tagName === "BR");
+                                        if (hasTail) {
+                                            lastDiv.appendChild(tailFragment);
+                                        } else if (lastDiv.childNodes.length === 0) {
+                                            lastDiv.appendChild(document.createElement("br"));
+                                        }
+
+                                        editor.insertBefore(frag, topBlock.nextSibling);
+                                        if (caretAnchor) {
+                                            placeCaretAfterNode(caretAnchor);
+                                        } else {
+                                            const caretRange = document.createRange();
+                                            caretRange.setStart(lastDiv, 0);
+                                            caretRange.collapse(true);
+                                            selection.removeAllRanges();
+                                            selection.addRange(caretRange);
+                                        }
+                                        return;
+                                    }
+
+                                    const frag = document.createDocumentFragment();
+                                    let lastInserted = null;
+                                    for (let i = 0; i < lines.length; i++) {
+                                        const div = document.createElement("div");
+                                        if (lines[i].length > 0) {
+                                            const tn = document.createTextNode(lines[i]);
+                                            div.appendChild(tn);
+                                            lastInserted = tn;
+                                        } else {
+                                            const br = document.createElement("br");
+                                            div.appendChild(br);
+                                            lastInserted = div;
+                                        }
+                                        frag.appendChild(div);
+                                    }
+                                    range.insertNode(frag);
+                                    placeCaretAfterNode(lastInserted);
+                                }
+
+                                editor.addEventListener("paste", function(event) {
+                                    const nativeText = (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getClipboardPlainText === 'function')
+                                        ? (AndroidBridge.getClipboardPlainText() || "")
+                                        : "";
+                                    const eventPlain = (event.clipboardData && event.clipboardData.getData('text/plain')) || "";
+                                    const eventHtml = (event.clipboardData && event.clipboardData.getData('text/html')) || "";
+
+                                    const normalizedNative = normalizeLineEndings(nativeText);
+                                    const normalizedEvent = normalizeLineEndings(eventPlain);
+                                    const isClipboardFresh = !normalizedNative || !normalizedEvent || normalizedNative === normalizedEvent;
+                                    const authoritativePlain = normalizedNative || normalizedEvent;
+
+                                    if (!authoritativePlain) {
+                                        return;
+                                    }
+
+                                    const isSmallSafeRichHtml = isClipboardFresh &&
+                                        eventHtml.length > 0 &&
+                                        eventHtml.length <= 6000 &&
+                                        authoritativePlain.length <= 2000 &&
+                                        !/<(script|style|iframe|object|embed|table)\b/i.test(eventHtml) &&
+                                        !/background-color\s*:\s*(?:rgb\(\s*25[0-5]|#fff|white)/i.test(eventHtml) &&
+                                        !/(?:^|[\s;])color\s*:\s*(?:rgb\(\s*0\s*,\s*0\s*,\s*0\s*\)|#000\b|black\b)/i.test(eventHtml);
+
+                                    if (isSmallSafeRichHtml) {
+                                        setTimeout(function() {
+                                            saveCurrentSelection();
+                                            scheduleStatsUpdate(true);
+                                            scheduleEditorSync(300);
+                                            scheduleFormattingSync(100);
+                                        }, 0);
+                                        return;
+                                    }
+
+                                    event.preventDefault();
+                                    insertPlainTextAtSelection(authoritativePlain);
+                                    pendingFontSize = null;
+                                    saveCurrentSelection();
+                                    scheduleStatsUpdate(true);
+                                    scheduleEditorSync(250);
+                                    scheduleFormattingSync(100);
+                                });
 
                                 function setTextDirection(direction) {
                                     document.documentElement.setAttribute('dir', direction);
@@ -1199,13 +1644,14 @@ fun NoteEditorScreen(
                                 }
 
                                 normalizeTodoTasks();
+                                pushStatsOnly();
                                 syncFormattingState();
 
                                 editor.addEventListener("input", function() {
                                     pendingFontSize = null;
                                     saveCurrentSelection();
                                     notifyEditorChanged(true);
-                                    syncFormattingState();
+                                    scheduleFormattingSync(120);
                                 });
 
                                 editor.addEventListener("change", function(event) {
@@ -1296,7 +1742,7 @@ fun NoteEditorScreen(
                             </html>
                         """.trimIndent()
 
-                        loadDataWithBaseURL(null, editorHtml, "text/html", "UTF-8", null)
+                        loadDataWithBaseURL(buildNoteBaseUrl(note.id), editorHtml, "text/html", "UTF-8", null)
                         webViewRef = this
                     }
                 }

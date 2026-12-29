@@ -400,4 +400,58 @@ class DataModelsTest {
         assertFalse(legacy.isDecoy)
     }
 
+    @Test
+    fun buildNoteCardPreview_truncatesLongTextAndCollapsesExtraWhitespace() {
+        assertEquals("", buildNoteCardPreview(null))
+        assertEquals("", buildNoteCardPreview("   \n\t  "))
+        assertEquals("Line 1\nLine 2", buildNoteCardPreview("\n\n  Line   1 \n\n\n  Line\t2  "))
+
+        val longNote = "كلمة طويلة ".repeat(5000)
+        val preview = buildNoteCardPreview(longNote, maxChars = 120)
+        assertTrue(preview.endsWith("…"))
+        assertTrue(preview.length <= 121)
+    }
+
+    @Test
+    fun countWordsFast_handlesNbspBomAndLargeText() {
+        assertEquals(0, countWordsFast(null))
+        assertEquals(2, countWordsFast("\uFEFFمرحبا\u00A0بالعالم"))
+        val large = "word ".repeat(25_000)
+        assertEquals(25_000, countWordsFast(large))
+    }
+
+    @Test
+    fun sanitizeEditorHtml_stripsDangerousMarkupAndPreservesSafeContent() {
+        val clean = "<div><b>مرحبا</b><img src=\"data:image/jpeg;base64,abc123\" /></div>"
+        assertEquals(clean, sanitizeEditorHtml(clean))
+
+        val dirty = "<div onclick=\"alert(1)\"><script>evil()</script><style>body{}</style><a href=\"javascript:alert(2)\">x</a><span>ok</span></div>"
+        val sanitized = sanitizeEditorHtml(dirty)
+        assertFalse(sanitized.contains("script", ignoreCase = true))
+        assertFalse(sanitized.contains("style", ignoreCase = true))
+        assertFalse(sanitized.contains("onclick", ignoreCase = true))
+        assertFalse(sanitized.contains("javascript:", ignoreCase = true))
+        assertTrue(sanitized.contains("<span>ok</span>"))
+    }
+
+    @Test
+    fun hasMeaningfulHtmlOrText_detectsTextAndEmbeddedMedia() {
+        assertFalse(hasMeaningfulHtmlOrText("", ""))
+        assertFalse(hasMeaningfulHtmlOrText("<div><br>&nbsp;</div>", "   "))
+        assertTrue(hasMeaningfulHtmlOrText("", "Hello"))
+        assertTrue(hasMeaningfulHtmlOrText("<img src=\"data:image/jpeg;base64,abc\" />", ""))
+    }
+
+    @Test
+    fun buildNoteBaseUrl_isolatesNotesAndSanitizesIds() {
+        val urlA = buildNoteBaseUrl("note-a")
+        val urlB = buildNoteBaseUrl("note-b")
+        assertEquals("https://note.local/note-a/", urlA)
+        assertEquals("https://note.local/note-b/", urlB)
+        assertFalse(urlA == urlB)
+        assertEquals("https://note.local/note/", buildNoteBaseUrl("   "))
+        assertEquals("https://note.local/a_b_c/", buildNoteBaseUrl("a/b?c"))
+    }
+
 }
+

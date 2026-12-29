@@ -14,7 +14,65 @@ import java.util.concurrent.ConcurrentHashMap
 internal fun vaultStoragePrefix(mode: VaultMode): String = if (mode == VaultMode.DECOY) "decoy_" else ""
 internal fun vaultBlobDirName(mode: VaultMode): String = if (mode == VaultMode.DECOY) "decoy_vault_blobs" else "vault_blobs"
 
-private val WORD_SPLIT_REGEX = "\\s+".toRegex()
+internal fun countWordsFast(text: String?): Int {
+    if (text.isNullOrEmpty()) return 0
+    var count = 0
+    var inWord = false
+    for (i in 0 until text.length) {
+        val ch = text[i]
+        if (ch.isWhitespace() || ch == '\u00A0' || ch == '\uFEFF') {
+            inWord = false
+        } else if (!inWord) {
+            inWord = true
+            count++
+        }
+    }
+    return count
+}
+
+internal fun buildNoteCardPreview(rawText: String?, maxChars: Int = 240): String {
+    if (rawText.isNullOrEmpty() || maxChars <= 0) return ""
+    val sb = StringBuilder(minOf(rawText.length, maxChars + 1))
+    var pendingSpace = false
+    var pendingNewline = false
+    var truncated = false
+    var i = 0
+    while (i < rawText.length) {
+        val ch = rawText[i]
+        i++
+        if (ch == '\r') continue
+        if (ch == '\n') {
+            if (sb.isNotEmpty()) {
+                pendingNewline = true
+                pendingSpace = false
+            }
+            continue
+        }
+        if (ch.isWhitespace() || ch == '\u00A0' || ch == '\uFEFF') {
+            if (sb.isNotEmpty() && !pendingNewline) {
+                pendingSpace = true
+            }
+            continue
+        }
+        val sepLen = if (pendingNewline || pendingSpace) 1 else 0
+        if (sb.length + sepLen >= maxChars) {
+            truncated = true
+            break
+        }
+        if (pendingNewline) {
+            sb.append('\n')
+        } else if (pendingSpace) {
+            sb.append(' ')
+        }
+        pendingNewline = false
+        pendingSpace = false
+        sb.append(ch)
+    }
+    if (truncated && sb.isNotEmpty()) {
+        sb.append('…')
+    }
+    return sb.toString()
+}
 
 internal fun canonicalizeVaultSubFolder(raw: String?): String {
     val trimmed = raw.orEmpty().trim()
@@ -35,10 +93,7 @@ data class NoteItem(
     var isSecret: Boolean = false,
     var textDirection: String = "rtl"
 ) {
-    fun wordCount(): Int {
-        val clean = (plainTextPreview as String?).orEmpty().trim()
-        return if (clean.isEmpty()) 0 else clean.split(WORD_SPLIT_REGEX).size
-    }
+    fun wordCount(): Int = countWordsFast(plainTextPreview as String?)
 
     fun charCount(): Int = (plainTextPreview as String?).orEmpty().length
 
