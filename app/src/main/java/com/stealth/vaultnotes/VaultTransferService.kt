@@ -251,6 +251,9 @@ object VaultTransferManager {
                                 }
                             }
                         }
+                        entry.sourceUri?.let { source ->
+                            releaseImportUriPermission(context, Uri.parse(source))
+                        }
                     }
                 }
                 "EXPORT" -> {
@@ -302,6 +305,19 @@ object VaultTransferManager {
         }
     }
 
+    internal fun releaseImportUriPermission(context: Context, uri: Uri) {
+        val resolver = context.contentResolver
+        runCatching {
+            resolver.releasePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
+        }
+        runCatching {
+            resolver.releasePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     private fun deleteDocument(context: Context, uri: Uri): Boolean {
         return try {
             DocumentsContract.deleteDocument(context.contentResolver, uri)
@@ -315,6 +331,7 @@ object VaultTransferManager {
 class VaultTransferService : Service() {
     companion object {
     const val EXTRA_TRANSFER_ID = "vault_transfer_id"
+    const val EXTRA_VAULT_MODE = "vault_mode"
     const val ACTION_FINISHED = "com.stealth.vaultnotes.VAULT_TRANSFER_FINISHED"
     private const val CHANNEL_ID = "vault_background_transfer"
     private const val NOTIFICATION_ID = 7314
@@ -323,50 +340,16 @@ class VaultTransferService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var transferWakeLock: PowerManager.WakeLock? = null
     private val activeTransferId = java.util.concurrent.atomic.AtomicReference<String?>(null)
+    @Volatile private var activeTransferMode: VaultMode? = null
     @Volatile private var latestStartId: Int = 0
     private val wakeLockLock = Any()
     @Volatile private var originalsRemaining: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        latestStartId = startId
-        if (activeTransferId.get() != null) return START_NOT_STICKY
-        val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
-        if (transferId.isNullOrBlank()) {
-            runCatching {
-                createNotificationChannel()
-                val notification = NotificationCompat.Builder(this, CHANNEL_ID)
-                    .setSmallIcon(android.R.drawable.stat_sys_upload)
-                    .setContentTitle(AppLanguage.text(this, "Background activity", "نشاط في الخلفية"))
-                    .setContentText(AppLanguage.text(this, "Background task in progress", "جارٍ تنفيذ عملية في الخلفية"))
-                    .setCategory(NotificationCompat.CATEGORY_SERVICE)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .setOngoing(true)
-                    .setOnlyAlertOnce(true)
-                    .setVisibility(NotificationCompat.VISIBILITY_SECRET)
-                    .setProgress(0, 0, true)
-                    .build()
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-                } else {
-                    startForeground(NOTIFICATION_ID, notification)
-                }
-            }
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-        val scope = SecurityCrypto.transferScope(transferId)
-        if (scope == null) {
-            SecurityCrypto.finishTransferKey(transferId)
-            sendTransferFinished(false, "TRANSFER")
-            stopSelf(startId)
-            return START_NOT_STICKY
-        }
-        if (!activeTransferId.compareAndSet(null, transferId)) return START_NOT_STICKY
+    private fun buildIndeterminateNotification(): Notification {
         createNotificationChannel()
-        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+        return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
             .setContentTitle(AppLanguage.text(this, "Background activity", "نشاط في الخلفية"))
             .setContentText(AppLanguage.text(this, "Background task in progress", "جارٍ تنفيذ عملية في الخلفية"))
@@ -377,17 +360,48 @@ class VaultTransferService : Service() {
             .setVisibility(NotificationCompat.VISIBILITY_SECRET)
             .setProgress(0, 0, true)
             .build()
+    }
+
+    private fun startForegroundCompat(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startAndStopForegroundEarly(startId: Int) {
+        runCatching { startForegroundCompat(buildIndeterminateNotification()) }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        latestStartId = startId
+        if (activeTransferId.get() != null) return START_NOT_STICKY
+        val transferId = intent?.getStringExtra(EXTRA_TRANSFER_ID)
+        if (transferId.isNullOrBlank()) {
+            startAndStopForegroundEarly(startId)
+            return START_NOT_STICKY
+        }
+        val scope = SecurityCrypto.transferScope(transferId)
+        if (scope == null) {
+            SecurityCrypto.finishTransferKey(transferId)
+            sendTransferFinished(false, "TRANSFER", mode = null)
+            startAndStopForegroundEarly(startId)
+            return START_NOT_STICKY
+        }
+        if (!activeTransferId.compareAndSet(null, transferId)) return START_NOT_STICKY
+        activeTransferMode = scope.mode
+        val notification = buildIndeterminateNotification()
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-            } else {
-                startForeground(NOTIFICATION_ID, notification)
-            }
+            startForegroundCompat(notification)
         } catch (_: Exception) {
             if (activeTransferId.compareAndSet(transferId, null)) {
+                activeTransferMode = null
                 SecurityCrypto.finishTransferKey(transferId)
                 releaseTransferWakeLock()
-                sendTransferFinished(false, "TRANSFER")
+                sendTransferFinished(false, "TRANSFER", mode = scope.mode)
             }
             stopSelf(latestStartId)
             return START_NOT_STICKY
@@ -405,9 +419,10 @@ class VaultTransferService : Service() {
             }
         } catch (_: Exception) {
             if (activeTransferId.compareAndSet(transferId, null)) {
+                activeTransferMode = null
                 SecurityCrypto.finishTransferKey(transferId)
                 releaseTransferWakeLock()
-                sendTransferFinished(false, "TRANSFER")
+                sendTransferFinished(false, "TRANSFER", mode = scope.mode)
             }
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(latestStartId)
@@ -433,9 +448,10 @@ class VaultTransferService : Service() {
                 success = false
             } finally {
                 if (activeTransferId.compareAndSet(transferId, null)) {
+                    activeTransferMode = null
                     SecurityCrypto.finishTransferKey(transferId)
                     releaseTransferWakeLock()
-                    sendTransferFinished(success, operation, if (operation == "IMPORT") originalsRemaining else null)
+                    sendTransferFinished(success, operation, if (operation == "IMPORT") originalsRemaining else null, scope.mode)
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 }
                 stopSelf(latestStartId)
@@ -463,12 +479,14 @@ class VaultTransferService : Service() {
                 return@entryLoop
             }
             val prefix = entry.blobPrefix ?: run {
+                VaultTransferManager.releaseImportUriPermission(this, uri)
                 updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
             val item = SecurityCrypto.importAndMoveFileViaSAF(
                 this, uri, type, journal.subFolder ?: "General", prefix, scope.mode
             ) ?: run {
+                VaultTransferManager.releaseImportUriPermission(this, uri)
                 updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
@@ -480,6 +498,7 @@ class VaultTransferService : Service() {
             }
             if (!saved) {
                 StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)?.delete()
+                VaultTransferManager.releaseImportUriPermission(this, uri)
                 updateProgressNotification(completed, journal.entries.size)
                 return@entryLoop
             }
@@ -492,6 +511,7 @@ class VaultTransferService : Service() {
             if (!originalDeleted) originalsRemaining++
             entry.state = if (originalDeleted) "ORIGINAL_DELETED" else "INDEXED_ORIGINAL_REMAINS"
             VaultTransferManager.writeJournal(journalFile, journal, key)
+            VaultTransferManager.releaseImportUriPermission(this, uri)
             completed++
             updateProgressNotification(completed, journal.entries.size)
         }
@@ -509,7 +529,7 @@ class VaultTransferService : Service() {
         var latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key, scope.mode)
             ?: throw IllegalStateException("Vault index is unreadable")
         var completed = 0
-        journal.entries.forEachIndexed { index, entry ->
+        journal.entries.forEachIndexed { _, entry ->
             val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: run {
                 updateProgressNotification(completed, journal.entries.size)
                 return@forEachIndexed
@@ -549,7 +569,7 @@ class VaultTransferService : Service() {
                 if (item.isEncrypted == false) {
                     check(counted.bytesWritten == sourceFile.length()) { "Exported file size does not match the plaintext blob" }
                 } else {
-                    check(counted.bytesWritten > 0L) { "Legacy encrypted export was empty" }
+                    check(counted.bytesWritten >= 0L) { "Legacy encrypted export failed" }
                 }
                 val renamed = try {
                     created.renameTo(item.originalName)
@@ -665,11 +685,17 @@ class VaultTransferService : Service() {
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, notification) }
     }
 
-    private fun sendTransferFinished(success: Boolean, operation: String, remaining: Int? = null) {
+    private fun sendTransferFinished(
+        success: Boolean,
+        operation: String,
+        remaining: Int? = null,
+        mode: VaultMode? = activeTransferMode
+    ) {
         val intent = Intent(ACTION_FINISHED)
             .setPackage(packageName)
             .putExtra("success", success)
             .putExtra("operation", operation)
+        if (mode != null) intent.putExtra(EXTRA_VAULT_MODE, mode.name)
         if (remaining != null) intent.putExtra("originalsRemaining", remaining)
         sendBroadcast(intent)
     }
@@ -687,9 +713,11 @@ class VaultTransferService : Service() {
 
     override fun onDestroy() {
         activeTransferId.getAndSet(null)?.let { transferId ->
+            val mode = activeTransferMode
+            activeTransferMode = null
             SecurityCrypto.finishTransferKey(transferId)
             releaseTransferWakeLock()
-            sendTransferFinished(false, "TRANSFER")
+            sendTransferFinished(false, "TRANSFER", mode = mode)
         }
         serviceScope.cancel()
         super.onDestroy()

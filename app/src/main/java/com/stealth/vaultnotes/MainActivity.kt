@@ -77,17 +77,56 @@ class MainActivity : ComponentActivity() {
     private val appLanguageState = mutableStateOf(AppLanguage.ARABIC)
     @Volatile private var isVaultPickerActive = false
     @Volatile private var isVaultUnlockInProgress = false
+    @Volatile private var privateNoteLockFlushHandler: (() -> Unit)? = null
     private var isActivityResumed = false
     private val autoLockHandler = Handler(Looper.getMainLooper())
     private var lastInteractionResetElapsed = 0L
+
+    private val pickerTimeoutRunnable = Runnable {
+        if (!isActivityResumed && isVaultOpenState.value && isVaultPickerActive) {
+            isVaultPickerActive = false
+            lockVaultUiAndSession()
+        }
+    }
+
     private val autoLockRunnable = Runnable {
         if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
-            SecurityCrypto.lockVaultSession(this)
-            isVaultOpenState.value = false
-            activeVaultModeState.value = VaultMode.PRIMARY
-            syncPanicSensor()
-            cancelAutoLockTimer()
+            lockVaultUiAndSession()
         }
+    }
+
+    private fun syncWindowSecurityFlag() {
+        if (isVaultOpenState.value) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    internal fun registerPrivateNoteLockFlush(handler: (() -> Unit)?) {
+        privateNoteLockFlushHandler = handler
+    }
+
+    internal fun notifyVaultInteraction() {
+        if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastInteractionResetElapsed >= 1000L) {
+                lastInteractionResetElapsed = now
+                resetAutoLockTimer()
+            }
+        }
+    }
+
+    private fun lockVaultUiAndSession() {
+        runCatching { privateNoteLockFlushHandler?.invoke() }
+        SecurityCrypto.lockVaultSession(this)
+        isVaultOpenState.value = false
+        activeVaultModeState.value = VaultMode.PRIMARY
+        isVaultUnlockInProgress = false
+        syncWindowSecurityFlag()
+        syncPanicSensor()
+        cancelAutoLockTimer()
+        autoLockHandler.removeCallbacks(pickerTimeoutRunnable)
     }
 
     override fun attachBaseContext(newBase: Context) {
@@ -103,26 +142,17 @@ class MainActivity : ComponentActivity() {
         )
         CrashReportManager.recordEvent(this, "MainActivity created")
         appLanguageState.value = AppLanguage.getLanguage(this)
-        // السماح بلقطات الشاشة في Debug أثناء الاختبار فقط.
-        // تظل الحماية مفعّلة تلقائيًا في Release لمنع لقطات الشاشة ومعاينة التطبيقات الحديثة.
-        if (!BuildConfig.DEBUG) {
-            window.setFlags(
-                WindowManager.LayoutParams.FLAG_SECURE,
-                WindowManager.LayoutParams.FLAG_SECURE
-            )
-        }
         // A recreated activity starts locked; never retain a cached vault key across recreation.
         SecurityCrypto.lockVaultSession(this)
+        syncWindowSecurityFlag()
 
         panicSensor = PanicSensor(this) {
             if (isVaultOpenState.value) {
                 runOnUiThread {
-                    triggerSubtleVibration()
-                    cancelAutoLockTimer()
-                    SecurityCrypto.lockVaultSession(this)
-                    isVaultOpenState.value = false
-                    activeVaultModeState.value = VaultMode.PRIMARY
-                    syncPanicSensor()
+                    if (isVaultOpenState.value) {
+                        triggerSubtleVibration()
+                        lockVaultUiAndSession()
+                    }
                 }
             }
         }
@@ -146,20 +176,20 @@ class MainActivity : ComponentActivity() {
                     vaultMode = activeVaultModeState.value,
                     onVaultStateChange = { open ->
                         if (!open) {
-                            SecurityCrypto.lockVaultSession(this)
-                            activeVaultModeState.value = VaultMode.PRIMARY
-                            cancelAutoLockTimer()
+                            lockVaultUiAndSession()
                         } else {
                             activeVaultModeState.value = SecurityCrypto.getActiveVaultMode()
                             lastInteractionResetElapsed = SystemClock.elapsedRealtime()
+                            isVaultOpenState.value = true
+                            syncWindowSecurityFlag()
+                            syncPanicSensor()
+                            resetAutoLockTimer()
                         }
-                        isVaultOpenState.value = open
-                        syncPanicSensor()
-                        if (open) resetAutoLockTimer()
                     },
-                    onVaultPickerStateChange = {
-                        isVaultPickerActive = it
-                        if (it) cancelAutoLockTimer() else resetAutoLockTimer()
+                    onVaultPickerStateChange = { active ->
+                        isVaultPickerActive = active
+                        autoLockHandler.removeCallbacks(pickerTimeoutRunnable)
+                        if (active) cancelAutoLockTimer() else resetAutoLockTimer()
                     },
                     onVaultUnlockProgressChange = { isVaultUnlockInProgress = it },
                     isVaultUnlockProgressActive = { isVaultUnlockInProgress },
@@ -199,13 +229,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onUserInteraction() {
         super.onUserInteraction()
-        if (isActivityResumed && isVaultOpenState.value && !isVaultPickerActive) {
-            val now = SystemClock.elapsedRealtime()
-            if (now - lastInteractionResetElapsed >= 1000L) {
-                lastInteractionResetElapsed = now
-                resetAutoLockTimer()
-            }
-        }
+        notifyVaultInteraction()
     }
 
     private fun triggerSubtleVibration() {
@@ -222,8 +246,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        autoLockHandler.removeCallbacks(pickerTimeoutRunnable)
         isVaultPickerActive = false
         isActivityResumed = true
+        syncWindowSecurityFlag()
         syncPanicSensor()
         resetAutoLockTimer()
     }
@@ -236,32 +262,40 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         cancelAutoLockTimer()
-        if ((isVaultOpenState.value || isVaultUnlockInProgress) && !isChangingConfigurations && !isVaultPickerActive) {
-            SecurityCrypto.lockVaultSession(this)
-            isVaultOpenState.value = false
-            activeVaultModeState.value = VaultMode.PRIMARY
-            isVaultUnlockInProgress = false
+        if ((isVaultOpenState.value || isVaultUnlockInProgress) && !isChangingConfigurations) {
+            if (!isVaultPickerActive) {
+                lockVaultUiAndSession()
+            } else {
+                // Safety net: if the user abandons the system picker/print screen by
+                // going Home or locking the device, still lock the vault after a grace window.
+                autoLockHandler.removeCallbacks(pickerTimeoutRunnable)
+                autoLockHandler.postDelayed(pickerTimeoutRunnable, 2L * 60L * 1000L)
+            }
         }
-        // Change launcher aliases only after this Activity has left the foreground.
-        // Disabling the alias that launched the currently visible Activity can make
-        // Android remove that Activity, which looks like an unexpected app exit.
+        // Change launcher aliases only after this Activity has left the foreground
+        // and not while a system picker/print flow is active.
         if (!isChangingConfigurations) {
             CrashReportManager.markAppBackgrounded(this)
         }
         syncPanicSensor()
-        if (!isChangingConfigurations) {
-            AppLanguage.updateLauncherAlias(this, AppLanguage.getLanguage(this))
+        if (!isChangingConfigurations && !isVaultPickerActive) {
+            val appCtx = applicationContext
+            val targetLanguage = AppLanguage.getLanguage(appCtx)
+            Thread({ AppLanguage.updateLauncherAlias(appCtx, targetLanguage) }, "launcher-alias-sync").apply {
+                isDaemon = true
+                start()
+            }
         }
         super.onStop()
     }
 
     override fun onDestroy() {
         cancelAutoLockTimer()
+        autoLockHandler.removeCallbacks(pickerTimeoutRunnable)
         if (!isChangingConfigurations) {
-            SecurityCrypto.lockVaultSession(this)
-            isVaultOpenState.value = false
-            activeVaultModeState.value = VaultMode.PRIMARY
+            lockVaultUiAndSession()
         }
+        privateNoteLockFlushHandler = null
         super.onDestroy()
     }
 }
@@ -697,7 +731,9 @@ fun StealthNotesApp(
                                         Toast.makeText(context, AppLanguage.text(context, "Could not export notes.", "تعذّر تصدير الملاحظات."), Toast.LENGTH_SHORT).show()
                                         return@DropdownMenuItem
                                     }
-                                    exportLauncher.launch("notes_backup.json")
+                                    runCatching { exportLauncher.launch("notes_backup.json") }.onFailure {
+                                        Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             )
                             DropdownMenuItem(
@@ -707,7 +743,9 @@ fun StealthNotesApp(
                                 onClick = {
                                     showOverflowMenu = false
                                     if (isLoadingNotes) return@DropdownMenuItem
-                                    importLauncher.launch(arrayOf("application/json", "*/*"))
+                                    runCatching { importLauncher.launch(arrayOf("application/json", "*/*")) }.onFailure {
+                                        Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
+                                    }
                                 }
                             )
                             }
@@ -724,7 +762,8 @@ fun StealthNotesApp(
                     containerColor = AmoledPalette.Accent,
                     contentColor = AmoledPalette.OnAccent,
                     onClick = {
-                        val newNote = NoteItem()
+                        val defaultDirection = if (currentLanguage == AppLanguage.ENGLISH) "ltr" else "rtl"
+                        val newNote = NoteItem(textDirection = defaultDirection)
                         newNoteId = newNote.id
                         activeNoteForEdit = newNote
                     }
@@ -757,7 +796,7 @@ fun StealthNotesApp(
                 },
                 singleLine = true,
                 shape = RoundedCornerShape(28.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrect = false),
                 keyboardActions = KeyboardActions(
                     onSearch = {
                         if (isVaultUnlockProgressActive()) return@KeyboardActions
@@ -779,7 +818,7 @@ fun StealthNotesApp(
                                     onVaultUnlockProgressChange(false)
                                     return@launch
                                 }
-                                if (verification.first && SecurityCrypto.hasActiveTransfers()) {
+                                if (verification.first && SecurityCrypto.hasActiveTransfers(SecurityCrypto.getActiveVaultMode())) {
                                     SecurityCrypto.lockVaultSession(context)
                                     onVaultUnlockProgressChange(false)
                                     Toast.makeText(
@@ -950,8 +989,8 @@ fun StealthNotesApp(
                             Spacer(Modifier.height(16.dp))
                             Text(
                                 when {
-                                    inTrash -> AppLanguage.text(context, "Trash is empty", "سلة المحذوفات فارغة")
                                     searchQuery.isNotBlank() -> AppLanguage.text(context, "No matching notes", "لا توجد ملاحظات مطابقة")
+                                    inTrash -> AppLanguage.text(context, "Trash is empty", "سلة المحذوفات فارغة")
                                     else -> AppLanguage.text(context, "No notes yet. Tap + to create one.", "لا توجد ملاحظات بعد. اضغط + لإنشاء ملاحظة.")
                                 },
                                 color = AmoledPalette.TextSecondary,

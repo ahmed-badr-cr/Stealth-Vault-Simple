@@ -76,8 +76,10 @@ object SecurityCrypto {
     internal fun transferKey(transferId: String): SecretKey? = transferScopes[transferId]?.key
     internal fun finishTransferKey(transferId: String) { transferScopes.remove(transferId) }
     fun hasActiveTransfers(): Boolean = transferScopes.isNotEmpty()
+    fun hasActiveTransfers(mode: VaultMode): Boolean = transferScopes.values.any { it.mode == mode }
 
     fun getActiveVaultMode(): VaultMode = synchronized(sessionLock) { activeVaultMode }
+    fun getSessionGeneration(): Long = synchronized(sessionLock) { sessionGeneration }
     fun isDecoySession(): Boolean = synchronized(sessionLock) {
         vaultSessionUnlocked && activeVaultMode == VaultMode.DECOY
     }
@@ -452,18 +454,18 @@ object SecurityCrypto {
         }
     }
 
-    fun encryptBytes(context: Context, plain: ByteArray): ByteArray {
+    fun encryptBytes(context: Context, plain: ByteArray, mode: VaultMode? = null): ByteArray {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, ensureAesKey(context))
+        cipher.init(Cipher.ENCRYPT_MODE, ensureAesKey(context, mode))
         return cipher.iv + cipher.doFinal(plain)
     }
 
-    fun decryptBytes(context: Context, encrypted: ByteArray): ByteArray {
+    fun decryptBytes(context: Context, encrypted: ByteArray, mode: VaultMode? = null): ByteArray {
         require(encrypted.size > 12) { "Encrypted data is incomplete" }
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(
             Cipher.DECRYPT_MODE,
-            ensureAesKey(context),
+            ensureAesKey(context, mode),
             GCMParameterSpec(128, encrypted.copyOfRange(0, 12))
         )
         return cipher.doFinal(encrypted.copyOfRange(12, encrypted.size))
