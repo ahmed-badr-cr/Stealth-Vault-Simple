@@ -15,15 +15,20 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.system.exitProcess
 
+private val DIAGNOSTIC_CONTENT_URI_REGEX = Regex("""content://\S+""")
+private val DIAGNOSTIC_FILE_URI_REGEX = Regex("""file://\S+""")
+private val DIAGNOSTIC_APP_STORAGE_REGEX = Regex("""/data/(?:data|user/\d+)/\S+""")
+private val DIAGNOSTIC_EXTERNAL_STORAGE_REGEX = Regex("""/(?:storage|sdcard|mnt)/\S+""")
+
 internal fun redactDiagnosticText(value: String, cachePath: String? = null, filesPath: String? = null): String {
     var redacted = value
     if (!cachePath.isNullOrBlank()) redacted = redacted.replace(cachePath, "[app-cache]")
     if (!filesPath.isNullOrBlank()) redacted = redacted.replace(filesPath, "[app-private]")
     return redacted
-        .replace(Regex("""content://\S+"""), "[content-uri]")
-        .replace(Regex("""file://\S+"""), "[file-uri]")
-        .replace(Regex("""/data/(?:data|user/\d+)/\S+"""), "[app-storage]")
-        .replace(Regex("""/(?:storage|sdcard|mnt)/\S+"""), "[external-storage]")
+        .replace(DIAGNOSTIC_CONTENT_URI_REGEX, "[content-uri]")
+        .replace(DIAGNOSTIC_FILE_URI_REGEX, "[file-uri]")
+        .replace(DIAGNOSTIC_APP_STORAGE_REGEX, "[app-storage]")
+        .replace(DIAGNOSTIC_EXTERNAL_STORAGE_REGEX, "[external-storage]")
 }
 
 /**
@@ -44,11 +49,6 @@ object CrashReportManager {
     private val fileLock = ReentrantLock()
     private val breadcrumbs = ArrayDeque<String>(MAX_BREADCRUMBS)
     private var breadcrumbsSeeded = false
-
-    private val contentUriRegex = Regex("""content://\S+""")
-    private val fileUriRegex = Regex("""file://\S+""")
-    private val appStorageRegex = Regex("""/data/(?:data|user/\d+)/\S+""")
-    private val externalStorageRegex = Regex("""/(?:storage|sdcard|mnt)/\S+""")
 
     @Volatile
     private var previousHandler: Thread.UncaughtExceptionHandler? = null

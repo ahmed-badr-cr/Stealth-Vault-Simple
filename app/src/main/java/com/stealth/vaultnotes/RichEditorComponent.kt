@@ -38,6 +38,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
@@ -73,6 +74,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.max
 
@@ -90,16 +92,19 @@ private fun EditorToolbarPillButton(
         .padding(horizontal = horizontalPadding), contentAlignment = Alignment.Center, content = content)
 }
 
-private val DANGEROUS_TAGS = listOf("script", "style", "iframe", "object", "embed", "meta", "base")
+private val DANGEROUS_TAGS = listOf(
+    "script", "style", "iframe", "object", "embed", "meta", "base",
+    "svg", "math", "details", "form", "link", "template", "noscript", "applet", "frame", "frameset"
+)
 private val DANGEROUS_TAG_PAIR_REGEXES = DANGEROUS_TAGS.associateWith { tag ->
     Regex("""(?is)<$tag\b[^>]*>.*?</$tag\s*>""")
 }
 private val DANGEROUS_TAG_SINGLE_REGEXES = DANGEROUS_TAGS.associateWith { tag ->
     Regex("""(?is)</?$tag\b[^>]*?/?>""")
 }
-private val EVENT_HANDLER_REGEX = Regex("""(?is)([\s/]+)on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
-private val DANGEROUS_QUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(["'])\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^"']*\2""")
-private val DANGEROUS_UNQUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction)\s*=\s*(?:javascript:|vbscript:|data\s*:\s*text/html)[^\s>]*""")
+private val EVENT_HANDLER_REGEX = Regex("""(?is)([\s/"'])(?:on[a-z]+|srcdoc)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)""")
+private val DANGEROUS_QUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction|xlink:href)\s*=\s*(["'])\s*(?:j\s*a\s*v\s*a\s*s\s*c\s*r\s*i\s*p\s*t\s*:|v\s*b\s*s\s*c\s*r\s*i\s*p\s*t\s*:|data\s*:\s*(?:text/html|image/svg\+xml)|&#)[^"']*\2""")
+private val DANGEROUS_UNQUOTED_URI_REGEX = Regex("""(?is)\b(href|src|action|formaction|xlink:href)\s*=\s*(?:javascript:|vbscript:|data\s*:\s*(?:text/html|image/svg\+xml)|&#)[^\s>]*""")
 private val SCRIPT_STYLE_STRIP_REGEX = Regex("(?is)<(script|style)[^>]*>.*?</\\1>")
 private val HTML_TAG_STRIP_REGEX = Regex("(?is)<[^>]*>")
 private val EMBEDDED_CONTENT_REGEX = Regex("(?is)<(img|video|audio|iframe|object|embed|svg|canvas)\\b")
@@ -128,7 +133,7 @@ internal fun sanitizeEditorHtml(raw: String): String {
     var safe = raw
     if (safe.contains('<')) {
         var pass = 0
-        while (pass < 5) {
+        while (pass < 12) {
             val previous = safe
             DANGEROUS_TAGS.forEach { tag ->
                 if (safe.contains("<$tag", ignoreCase = true) || safe.contains("</$tag", ignoreCase = true)) {
@@ -141,11 +146,14 @@ internal fun sanitizeEditorHtml(raw: String): String {
         }
     }
     if (safe.contains('=')) {
-        safe = safe.replace(EVENT_HANDLER_REGEX, " ")
-        if (safe.contains("javascript:", ignoreCase = true) ||
-            safe.contains("vbscript:", ignoreCase = true) ||
-            safe.contains("data", ignoreCase = true)
-        ) {
+        var attrPass = 0
+        while (attrPass < 5) {
+            val previous = safe
+            safe = safe.replace(EVENT_HANDLER_REGEX, "$1")
+            attrPass++
+            if (safe == previous) break
+        }
+        if (safe.contains(':') || safe.contains("&#")) {
             safe = safe.replace(DANGEROUS_QUOTED_URI_REGEX, "$1=\"#\"")
             safe = safe.replace(DANGEROUS_UNQUOTED_URI_REGEX, "$1=\"#\"")
         }
@@ -232,13 +240,14 @@ fun NoteEditorScreen(
 
     var webViewRef by remember(note.id) { mutableStateOf<WebView?>(null) }
     val initialSafeHtml = remember(note.id) { sanitizeEditorHtml(note.htmlContent) }
-    val latestHtml = remember(note.id) { AtomicReference(note.htmlContent) }
+    val latestHtml = remember(note.id) { AtomicReference(initialSafeHtml) }
     val latestPlainText = remember(note.id) { AtomicReference(note.plainTextPreview) }
+    val latestEditRevision = remember(note.id) { AtomicLong(0L) }
     val lastSavedSnapshot = remember(note.id) {
         AtomicReference(
             NoteSavedSnapshot(
                 title = note.title,
-                htmlContent = note.htmlContent,
+                htmlContent = initialSafeHtml,
                 plainText = note.plainTextPreview,
                 isPinned = note.isPinned,
                 textDirection = initialDirection
@@ -246,8 +255,15 @@ fun NoteEditorScreen(
         )
     }
     val hasBodyChangesSinceSave = remember(note.id) { AtomicBoolean(false) }
+    val isMovingToTrash = remember(note.id) { AtomicBoolean(false) }
     val isDisposed = remember(note.id) { AtomicBoolean(false) }
     val isWebViewDestroyed = remember(note.id) { AtomicBoolean(false) }
+
+    fun notifyPrivateInteraction() {
+        if (isPrivateNote) {
+            (activity as? MainActivity)?.notifyVaultInteraction()
+        }
+    }
 
     fun encodeBitmapToBase64AndInsert(bmp: Bitmap) {
         scope.launch {
@@ -269,7 +285,9 @@ fun NoteEditorScreen(
                     scaled.compress(Bitmap.CompressFormat.JPEG, 75, out)
                     Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
                 }
-                webViewRef?.evaluateJavascript("insertBase64Image('data:image/jpeg;base64,$base64');", null)
+                if (!isDisposed.get()) {
+                    webViewRef?.evaluateJavascript("insertBase64Image('data:image/jpeg;base64,$base64');", null)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -368,7 +386,7 @@ fun NoteEditorScreen(
 
     fun buildUpdatedNote(): NoteItem = note.copy(
         title = title.ifBlank { AppLanguage.text(context, "Untitled note", "ملاحظة بلا عنوان") },
-        htmlContent = latestHtml.get(),
+        htmlContent = sanitizeEditorHtml(latestHtml.get()),
         plainTextPreview = latestPlainText.get(),
         drawingPathsJson = note.drawingPathsJson,
         isPinned = isPinned,
@@ -414,20 +432,55 @@ fun NoteEditorScreen(
         bodyEditedInSession = hasBodyChangesSinceSave.get()
     )
 
-    fun recordSavedSnapshot(savedNote: NoteItem) {
+    fun recordSavedSnapshot(savedNote: NoteItem, savedTitle: String, savedRevision: Long) {
         lastSavedSnapshot.set(
             NoteSavedSnapshot(
-                title = title,
+                title = savedTitle,
                 htmlContent = savedNote.htmlContent,
                 plainText = savedNote.plainTextPreview,
                 isPinned = savedNote.isPinned,
                 textDirection = savedNote.textDirection
             )
         )
-        hasBodyChangesSinceSave.set(false)
+        if (latestEditRevision.get() == savedRevision) {
+            hasBodyChangesSinceSave.set(false)
+        }
         val editorView = webViewRef
         if (editorView != null && !isDisposed.get()) {
-            editorView.evaluateJavascript("if (typeof markEditorSaved === 'function') markEditorSaved();", null)
+            editorView.evaluateJavascript(
+                "if (typeof markEditorSaved === 'function') markEditorSaved($savedRevision);",
+                null
+            )
+        }
+    }
+
+    fun flushWebViewWithTimeout(action: () -> Unit) {
+        val editorView = webViewRef
+        if (editorView == null || isDisposed.get()) {
+            action()
+            return
+        }
+        val completed = AtomicBoolean(false)
+        val timeoutRunnable = Runnable {
+            if (completed.compareAndSet(false, true)) {
+                action()
+            }
+        }
+        mainHandler.postDelayed(timeoutRunnable, 2500L)
+        try {
+            editorView.evaluateJavascript(
+                "(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();"
+            ) {
+                mainHandler.removeCallbacks(timeoutRunnable)
+                if (completed.compareAndSet(false, true)) {
+                    action()
+                }
+            }
+        } catch (_: Exception) {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            if (completed.compareAndSet(false, true)) {
+                action()
+            }
         }
     }
 
@@ -435,10 +488,13 @@ fun NoteEditorScreen(
         scope.launch {
             saveMutex.withLock {
                 try {
+                    if (isMovingToTrash.get()) return@withLock
                     if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) { onBack(); return@withLock }
                     if (hasBeenPersisted && !hasUnsavedChanges()) { onBack(); return@withLock }
+                    val capturedTitle = title
+                    val capturedRev = latestEditRevision.get()
                     val updated = buildUpdatedNote()
-                    onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
+                    onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated, capturedTitle, capturedRev)
                     Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
                     onBack()
                 } catch (e: CancellationException) { throw e
@@ -449,18 +505,22 @@ fun NoteEditorScreen(
         }
     }
     fun saveInPlace() {
-        if (isSaving) return
+        if (isSaving || isMovingToTrash.get()) return
         isSaving = true
+        notifyPrivateInteraction()
         val persist: () -> Unit = {
             scope.launch {
                 saveMutex.withLock {
                     try {
+                        if (isMovingToTrash.get()) return@withLock
                         if (hasBeenPersisted && !hasUnsavedChanges()) {
                             Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
                             return@withLock
                         }
+                        val capturedTitle = title
+                        val capturedRev = latestEditRevision.get()
                         val updated = buildUpdatedNote()
-                        onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
+                        onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated, capturedTitle, capturedRev)
                         Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
                     } catch (e: CancellationException) { throw e
                     } catch (_: Exception) {
@@ -469,16 +529,12 @@ fun NoteEditorScreen(
                 }
             }
         }
-        val editorView = webViewRef
-        if (editorView == null || isDisposed.get()) persist()
-        else editorView.evaluateJavascript("if (typeof flushEditorChanges === 'function') flushEditorChanges(); true;") { persist() }
+        flushWebViewWithTimeout(persist)
     }
     fun saveAndExit() {
-        if (isSaving) return
+        if (isSaving || isMovingToTrash.get()) return
         isSaving = true
-        val editorView = webViewRef
-        if (editorView == null || isDisposed.get()) persistAndExitAfterFlush()
-        else editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistAndExitAfterFlush() }
+        flushWebViewWithTimeout { persistAndExitAfterFlush() }
     }
 
 
@@ -489,25 +545,83 @@ fun NoteEditorScreen(
             return
         }
 
-        val printTitle = title.trim()
+        val displayTitle = title.trim()
+        val printTitle = displayTitle
             .ifBlank { "Note" }
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
             .take(80)
+        val quotedPrintTitle = org.json.JSONObject.quote(displayTitle)
 
         onPickerStateChange(true)
+        val printStarted = AtomicBoolean(false)
+        val startPrintJob: (Boolean) -> Unit = { ready ->
+            if (printStarted.compareAndSet(false, true)) {
+                try {
+                    if (!ready || isDisposed.get() || activity.isFinishing || activity.isDestroyed) {
+                        throw IllegalStateException("The activity is no longer active.")
+                    }
+                    val printManager = printContext.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+                        ?: throw IllegalStateException("Print service is unavailable.")
+                    val printAttributes = PrintAttributes.Builder()
+                        .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                        .setMinMargins(PrintAttributes.Margins(250, 250, 250, 250))
+                        .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
+                        .build()
+
+                    onPickerStateChange(true)
+                    printManager.print(
+                        printTitle,
+                        editorView.createPrintDocumentAdapter(printTitle),
+                        printAttributes
+                    )
+                    Toast.makeText(
+                        context,
+                        AppLanguage.text(context, "Choose Save as PDF in the print screen to save this note.", "اختر «حفظ بتنسيق PDF» من شاشة الطباعة لحفظ هذه الملاحظة."),
+                        Toast.LENGTH_LONG
+                    ).show()
+                } catch (error: Exception) {
+                    onPickerStateChange(false)
+                    Log.e("NotesPrint", "Failed to start A4 PDF export", error)
+                    CrashReportManager.recordEvent(context, "PDF print export failed", error)
+                    val message = AppLanguage.text(
+                        context,
+                        "Could not prepare the PDF for printing. Please try again.",
+                        "تعذّر تجهيز ملف PDF للطباعة. حاول مرة أخرى."
+                    )
+                    Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                }
+            }
+        }
+        val printTimeout = Runnable { startPrintJob(false) }
+        mainHandler.postDelayed(printTimeout, 3000L)
         editorView.evaluateJavascript(
             """
             (function() {
                 if (typeof flushEditorChanges === 'function') flushEditorChanges();
+                var titleText = $quotedPrintTitle;
+                var heading = document.getElementById('pdf-print-title');
+                if (titleText && titleText.trim().length > 0) {
+                    if (!heading) {
+                        heading = document.createElement('h1');
+                        heading.id = 'pdf-print-title';
+                        document.body.insertBefore(heading, document.getElementById('editor'));
+                    }
+                    heading.textContent = titleText;
+                    heading.setAttribute('dir', document.documentElement.getAttribute('dir') || 'rtl');
+                } else if (heading) {
+                    heading.remove();
+                }
                 var style = document.getElementById('pdf-print-style');
                 if (!style) {
                     style = document.createElement('style');
                     style.id = 'pdf-print-style';
                     document.head.appendChild(style);
                 }
-                style.textContent = '@page { size: A4; margin: 12mm; }' +
+                style.textContent = '#pdf-print-title { display: none; }' +
+                    '@page { size: A4; margin: 12mm; }' +
                     '@media print {' +
                     'html, body { background: #ffffff !important; color: #111111 !important; padding: 0 !important; margin: 0 !important; min-height: 0 !important; }' +
+                    '#pdf-print-title { display: block !important; color: #111111 !important; font-size: 20px !important; font-weight: 700 !important; margin: 0 0 12px 0 !important; padding-bottom: 8px !important; border-bottom: 1px solid #d0d7de !important; }' +
                     '#editor { background: #ffffff !important; color: #111111 !important; min-height: 0 !important; outline: none !important; }' +
                     'font[color="#F4F7FA" i], span[style*="#f4f7fa" i], span[style*="244, 247, 250"] { color: #111111 !important; }' +
                     '[style*="#6B4E08" i], [style*="107, 78, 8"] { background-color: #FEF08A !important; color: #111111 !important; }' +
@@ -525,40 +639,8 @@ fun NoteEditorScreen(
             })();
             """.trimIndent()
         ) {
-            try {
-                if (activity.isFinishing || activity.isDestroyed) {
-                    throw IllegalStateException("The activity is no longer active.")
-                }
-                val printManager = printContext.getSystemService(Context.PRINT_SERVICE) as? PrintManager
-                    ?: throw IllegalStateException("Print service is unavailable.")
-                val printAttributes = PrintAttributes.Builder()
-                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
-                    .setMinMargins(PrintAttributes.Margins(250, 250, 250, 250))
-                    .setColorMode(PrintAttributes.COLOR_MODE_COLOR)
-                    .build()
-
-                onPickerStateChange(true)
-                printManager.print(
-                    printTitle,
-                    editorView.createPrintDocumentAdapter(printTitle),
-                    printAttributes
-                )
-                Toast.makeText(
-                    context,
-                    AppLanguage.text(context, "Choose Save as PDF in the print screen to save this note.", "اختر «حفظ بتنسيق PDF» من شاشة الطباعة لحفظ هذه الملاحظة."),
-                    Toast.LENGTH_LONG
-                ).show()
-            } catch (error: Exception) {
-                onPickerStateChange(false)
-                Log.e("NotesPrint", "Failed to start A4 PDF export", error)
-                CrashReportManager.recordEvent(context, "PDF print export failed", error)
-                val message = AppLanguage.text(
-                    context,
-                    "Could not prepare the PDF for printing. Please try again.",
-                    "تعذّر تجهيز ملف PDF للطباعة. حاول مرة أخرى."
-                )
-                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-            }
+            mainHandler.removeCallbacks(printTimeout)
+            startPrintJob(true)
         }
     }
 
@@ -571,21 +653,80 @@ fun NoteEditorScreen(
         }
     }
 
+    // Flush unsaved private note edits using a key captured synchronously BEFORE
+    // MainActivity locks the session (auto-lock, panic lock, or onStop backgrounding).
+    val flushPrivateNoteBeforeLock by rememberUpdatedState {
+        if (!isPrivateNote || isSaving || isMovingToTrash.get() || !SecurityCrypto.isVaultSessionUnlocked()) return@rememberUpdatedState
+        if ((discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) || (hasBeenPersisted && !hasUnsavedChanges())) {
+            return@rememberUpdatedState
+        }
+        val capturedScope = runCatching { SecurityCrypto.activeTransferScope() }.getOrNull() ?: return@rememberUpdatedState
+        val capturedTitle = title
+        val capturedRev = latestEditRevision.get()
+        val updated = buildUpdatedNote().copy(isSecret = true)
+        val appContext = context.applicationContext
+        hasBeenPersisted = true
+        recordSavedSnapshot(updated, capturedTitle, capturedRev)
+        activity.lifecycleScope.launch(NonCancellable + Dispatchers.IO) {
+            saveMutex.withLock {
+                StorageRepository.upsertSecretNoteWithKey(appContext, updated, capturedScope.key, capturedScope.mode)
+            }
+        }
+    }
+
+    DisposableEffect(activity, note.id, isPrivateNote) {
+        val mainActivity = activity as? MainActivity
+        if (isPrivateNote) {
+            mainActivity?.registerPrivateNoteLockFlush { flushPrivateNoteBeforeLock() }
+        }
+        onDispose {
+            if (isPrivateNote) {
+                mainActivity?.registerPrivateNoteLockFlush(null)
+            }
+        }
+    }
+
     // Preserve the current note before the activity is paused (for example, when
-    // opening a file picker or leaving the app). This is especially important
-    // because the vault locks and removes its editor when sent to the background.
+    // opening a file picker or leaving the app). Capture the vault key synchronously
+    // on pause so a subsequent onStop() lock cannot drop the in-flight private save.
     val saveDraftOnPause by rememberUpdatedState {
-        if (isSaving || isDisposed.get() || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
+        if (isSaving || isMovingToTrash.get() || isDisposed.get() || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
+        val capturedPrivateScope = if (isPrivateNote) {
+            runCatching { SecurityCrypto.activeTransferScope() }.getOrNull()
+        } else null
         val persistDraft: () -> Unit = {
-            if ((!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) && (!hasBeenPersisted || hasUnsavedChanges())) {
+            if (!isMovingToTrash.get() && (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) && (!hasBeenPersisted || hasUnsavedChanges())) {
+                val capturedTitle = title
+                val capturedRev = latestEditRevision.get()
+                val updated = buildUpdatedNote()
+                val appContext = context.applicationContext
                 activity.lifecycleScope.launch(NonCancellable) {
                     saveMutex.withLock {
                         try {
-                            if (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked()) return@withLock
+                            if (isMovingToTrash.get()) return@withLock
                             if (hasBeenPersisted && !hasUnsavedChanges()) return@withLock
-                            val updated = buildUpdatedNote()
-                            onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
+                            if (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked()) {
+                                val scopeForSave = capturedPrivateScope ?: return@withLock
+                                val savedWithKey = withContext(Dispatchers.IO) {
+                                    StorageRepository.upsertSecretNoteWithKey(appContext, updated.copy(isSecret = true), scopeForSave.key, scopeForSave.mode)
+                                }
+                                if (savedWithKey) {
+                                    hasBeenPersisted = true
+                                    recordSavedSnapshot(updated, capturedTitle, capturedRev)
+                                }
+                                return@withLock
+                            }
+                            onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated, capturedTitle, capturedRev)
                         } catch (_: VaultSessionLockedException) {
+                            if (isPrivateNote && capturedPrivateScope != null) {
+                                val savedWithKey = withContext(Dispatchers.IO) {
+                                    StorageRepository.upsertSecretNoteWithKey(appContext, updated.copy(isSecret = true), capturedPrivateScope.key, capturedPrivateScope.mode)
+                                }
+                                if (savedWithKey) {
+                                    hasBeenPersisted = true
+                                    recordSavedSnapshot(updated, capturedTitle, capturedRev)
+                                }
+                            }
                         } catch (_: CancellationException) {
                         } catch (_: Exception) {
                             Toast.makeText(context, AppLanguage.text(context, "Could not auto-save this note. Reopen it and try saving again.", "تعذّر الحفظ التلقائي لهذه الملاحظة. افتحها مجددًا وحاول الحفظ."), Toast.LENGTH_LONG).show()
@@ -594,9 +735,7 @@ fun NoteEditorScreen(
                 }
             }
         }
-        val editorView = webViewRef
-        if (editorView != null && !isDisposed.get()) editorView.evaluateJavascript("(function(){ if (typeof flushEditorChanges === 'function') flushEditorChanges(); return true; })();") { persistDraft() }
-        else persistDraft()
+        flushWebViewWithTimeout(persistDraft)
     }
     DisposableEffect(activity, note.id) {
         val observer = LifecycleEventObserver { _, event ->
@@ -688,7 +827,11 @@ fun NoteEditorScreen(
                                          DropdownMenuItem(
                                              text = { Text(AppLanguage.text(context, "Move to Trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
                                              leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null, tint = AmoledPalette.Danger) },
-                                             onClick = { showNoteOptions = false; onMoveToTrash() }
+                                             onClick = {
+                                                 showNoteOptions = false
+                                                 isMovingToTrash.set(true)
+                                                 onMoveToTrash()
+                                             }
                                          )
                                      }
                                 }
@@ -699,9 +842,16 @@ fun NoteEditorScreen(
                 )
                 Row(Modifier.fillMaxWidth().background(AmoledPalette.Chrome).padding(horizontal = 12.dp, vertical = 2.dp)) {
                     TextField(
-                        modifier = Modifier.fillMaxWidth(), value = title, onValueChange = { title = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        value = title,
+                        onValueChange = {
+                            title = it
+                            notifyPrivateInteraction()
+                        },
                         placeholder = { Text(AppLanguage.text(context, "Note title...", "عنوان الملاحظة..."), color = AmoledPalette.TextMuted) },
-                        singleLine = true, textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(autoCorrect = !isPrivateNote),
+                        textStyle = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                         colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent, unfocusedContainerColor = Color.Transparent,
                             focusedTextColor = AmoledPalette.TextPrimary, unfocusedTextColor = AmoledPalette.TextPrimary,
                             cursorColor = AmoledPalette.Accent, focusedIndicatorColor = Color.Transparent, unfocusedIndicatorColor = Color.Transparent)
@@ -908,6 +1058,7 @@ fun NoteEditorScreen(
                                 if (isDisposed.get()) return
                                 mainHandler.post {
                                     if (isDisposed.get()) return@post
+                                    notifyPrivateInteraction()
                                     val safeWords = words.coerceAtLeast(0)
                                     val safeChars = chars.coerceAtLeast(0)
                                     if (wordCount != safeWords) wordCount = safeWords
@@ -917,13 +1068,15 @@ fun NoteEditorScreen(
                             }
 
                             @JavascriptInterface
-                            fun onContentChanged(html: String, text: String, words: Int, chars: Int, hasContent: Boolean, bodyChanged: Boolean) {
+                            fun onContentChanged(html: String, text: String, words: Int, chars: Int, hasContent: Boolean, bodyChanged: Boolean, revision: Long) {
                                 if (isDisposed.get()) return
                                 latestHtml.set(html)
                                 latestPlainText.set(text)
                                 hasBodyChangesSinceSave.set(bodyChanged)
+                                latestEditRevision.set(revision)
                                 mainHandler.post {
                                     if (isDisposed.get()) return@post
+                                    notifyPrivateInteraction()
                                     val safeWords = words.coerceAtLeast(0)
                                     val safeChars = chars.coerceAtLeast(0)
                                     if (wordCount != safeWords) wordCount = safeWords
@@ -954,9 +1107,10 @@ fun NoteEditorScreen(
                                 if (isDisposed.get()) return
                                 mainHandler.post {
                                     if (isDisposed.get()) return@post
+                                    notifyPrivateInteraction()
                                     editorWebView.requestFocus()
-                                    val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-                                    imm.showSoftInput(editorWebView, InputMethodManager.SHOW_IMPLICIT)
+                                    val imm = ctx.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                    imm?.showSoftInput(editorWebView, InputMethodManager.SHOW_IMPLICIT)
                                 }
                             }
                         }, "AndroidBridge")
@@ -1191,6 +1345,7 @@ fun NoteEditorScreen(
                                     return editor.innerHTML;
                                 }
 
+                                const IDLE_SYNC_MS = ${if (isPrivateNote) 500 else 1200};
                                 let editorSyncTimer = null;
                                 let statsTimer = null;
                                 let formattingSyncTimer = null;
@@ -1201,6 +1356,7 @@ fun NoteEditorScreen(
                                 let editorDirty = false;
                                 let hasUserEditedBody = false;
                                 let lastSavedRenderedHtml = "";
+                                let editRevision = 0;
 
                                 function saveCurrentSelection() {
                                     const selection = window.getSelection();
@@ -1238,20 +1394,22 @@ fun NoteEditorScreen(
                                     if (statsTimer !== null) clearTimeout(statsTimer);
                                     statsTimer = setTimeout(pushStatsOnly, 260);
                                 }
-                                function scheduleEditorSync(delayMs) {
+                                function scheduleEditorSync(delayMs, alreadyCounted) {
+                                    if (!alreadyCounted) editRevision++;
                                     editorDirty = true;
                                     hasUserEditedBody = true;
                                     if (editorSyncTimer !== null) clearTimeout(editorSyncTimer);
                                     editorSyncTimer = setTimeout(function() {
                                         editorSyncTimer = null;
-                                        notifyEditorChanged(false);
+                                        notifyEditorChanged(false, true);
                                     }, delayMs);
                                 }
-                                function notifyEditorChanged(debounce) {
+                                function notifyEditorChanged(debounce, fromFlush) {
+                                    if (!fromFlush) editRevision++;
                                     hasUserEditedBody = true;
                                     if (debounce) {
                                         scheduleStatsUpdate(false);
-                                        scheduleEditorSync(1200);
+                                        scheduleEditorSync(IDLE_SYNC_MS, true);
                                         return;
                                     }
                                     if (editorSyncTimer !== null) { clearTimeout(editorSyncTimer); editorSyncTimer = null; }
@@ -1262,13 +1420,14 @@ fun NoteEditorScreen(
                                     const words = countWordsFast(plain);
                                     const hasContent = words > 0 || plain.trim().length > 0 || hasEmbeddedMedia();
                                     const bodyChanged = serialized !== lastSavedRenderedHtml;
-                                    AndroidBridge.onContentChanged(serialized, plain, words, plain.length, hasContent, bodyChanged);
+                                    AndroidBridge.onContentChanged(serialized, plain, words, plain.length, hasContent, bodyChanged, editRevision);
                                 }
                                 function flushEditorChanges() {
                                     if (!hasUserEditedBody) return;
-                                    notifyEditorChanged(false);
+                                    notifyEditorChanged(false, true);
                                 }
-                                function markEditorSaved() {
+                                function markEditorSaved(savedRevision) {
+                                    if (savedRevision !== undefined && savedRevision !== editRevision) return;
                                     lastSavedRenderedHtml = serializeEditorHtml();
                                     hasUserEditedBody = false;
                                     editorDirty = false;
@@ -1498,13 +1657,29 @@ fun NoteEditorScreen(
                                         return;
                                     }
 
+                                    function hasDarkTextColor(html) {
+                                        if (/(?:^|[\s;])color\s*:\s*(?:black\b|#[0-4][0-4][0-4]\b|#[0-4][0-9a-f][0-4][0-9a-f][0-4][0-9a-f]\b)/i.test(html)) {
+                                            return true;
+                                        }
+                                        const rgbMatches = html.match(/(?:^|[\s;])color\s*:\s*rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/gi);
+                                        if (rgbMatches) {
+                                            for (let i = 0; i < rgbMatches.length; i++) {
+                                                const nums = rgbMatches[i].match(/(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/);
+                                                if (nums && parseInt(nums[1], 10) <= 85 && parseInt(nums[2], 10) <= 85 && parseInt(nums[3], 10) <= 85) {
+                                                    return true;
+                                                }
+                                            }
+                                        }
+                                        return false;
+                                    }
+
                                     const isSmallSafeRichHtml = isClipboardFresh &&
                                         eventHtml.length > 0 &&
                                         eventHtml.length <= 6000 &&
                                         authoritativePlain.length <= 2000 &&
-                                        !/<(script|style|iframe|object|embed|table)\b/i.test(eventHtml) &&
+                                        !/<(script|style|iframe|object|embed|table|svg|math|form|details)\b/i.test(eventHtml) &&
                                         !/background-color\s*:\s*(?:rgb\(\s*25[0-5]|#fff|white)/i.test(eventHtml) &&
-                                        !/(?:^|[\s;])color\s*:\s*(?:rgb\(\s*0\s*,\s*0\s*,\s*0\s*\)|#000\b|black\b)/i.test(eventHtml);
+                                        !hasDarkTextColor(eventHtml);
 
                                     if (isSmallSafeRichHtml) {
                                         setTimeout(function() {
@@ -1679,7 +1854,22 @@ fun NoteEditorScreen(
                                         currentTask.parentNode.insertBefore(created.task, currentTask.nextSibling);
                                     } else if (range) {
                                         range.deleteContents();
-                                        range.insertNode(created.task);
+                                        let topChild = range.startContainer;
+                                        while (topChild && topChild !== editor && topChild.parentNode !== editor) {
+                                            topChild = topChild.parentNode;
+                                        }
+                                        if (topChild && topChild !== editor && topChild.parentNode === editor) {
+                                            const isEmptyBlock = topChild.nodeType === Node.ELEMENT_NODE &&
+                                                (topChild.textContent || "").trim().length === 0 &&
+                                                !topChild.querySelector("img, video, audio, input");
+                                            if (isEmptyBlock) {
+                                                editor.replaceChild(created.task, topChild);
+                                            } else {
+                                                editor.insertBefore(created.task, topChild.nextSibling);
+                                            }
+                                        } else {
+                                            editor.appendChild(created.task);
+                                        }
                                     } else {
                                         editor.appendChild(created.task);
                                     }
@@ -1750,33 +1940,68 @@ fun NoteEditorScreen(
                                     notifyEditorChanged();
                                 });
 
-                                editor.addEventListener("keydown", function(event) {
+                                let lastTodoActionAt = 0;
+                                function handleTodoEnter(event) {
                                     const currentLabel = getCurrentTodoLabel();
-                                    if (!currentLabel) return;
+                                    if (!currentLabel) return false;
                                     const currentTask = currentLabel.closest(".todo-item");
-                                    if (!currentTask) return;
-
-                                    if (event.key === "Enter" && !event.shiftKey) {
+                                    if (!currentTask) return false;
+                                    const now = Date.now();
+                                    if (now - lastTodoActionAt < 50) {
                                         event.preventDefault();
-                                        if ((currentLabel.textContent || "").trim().length === 0) {
-                                            exitTodoAt(currentTask);
-                                            return;
-                                        }
+                                        return true;
+                                    }
+                                    lastTodoActionAt = now;
+                                    event.preventDefault();
+                                    if ((currentLabel.textContent || "").trim().length === 0) {
+                                        exitTodoAt(currentTask);
+                                    } else {
                                         splitTodoAtCaret(currentLabel, currentTask);
+                                    }
+                                    return true;
+                                }
+
+                                function handleTodoBackspace(event) {
+                                    const currentLabel = getCurrentTodoLabel();
+                                    if (!currentLabel || !isCaretAtEdge(currentLabel, true)) return false;
+                                    const currentTask = currentLabel.closest(".todo-item");
+                                    if (!currentTask) return false;
+                                    const now = Date.now();
+                                    if (now - lastTodoActionAt < 50) {
+                                        event.preventDefault();
+                                        return true;
+                                    }
+                                    if ((currentLabel.textContent || "").length === 0) {
+                                        lastTodoActionAt = now;
+                                        event.preventDefault();
+                                        exitTodoAt(currentTask);
+                                        return true;
+                                    }
+                                    const previousTask = currentTask.previousElementSibling;
+                                    if (previousTask && previousTask.classList.contains("todo-item")) {
+                                        lastTodoActionAt = now;
+                                        event.preventDefault();
+                                        mergeWithPreviousTask(currentLabel, currentTask);
+                                        return true;
+                                    }
+                                    return false;
+                                }
+
+                                editor.addEventListener("beforeinput", function(event) {
+                                    if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
+                                        handleTodoEnter(event);
+                                    } else if (event.inputType === "deleteContentBackward") {
+                                        handleTodoBackspace(event);
+                                    }
+                                });
+
+                                editor.addEventListener("keydown", function(event) {
+                                    if (event.key === "Enter" && !event.shiftKey) {
+                                        handleTodoEnter(event);
                                         return;
                                     }
-
-                                    if (event.key === "Backspace" && isCaretAtEdge(currentLabel, true)) {
-                                        if ((currentLabel.textContent || "").length === 0) {
-                                            event.preventDefault();
-                                            exitTodoAt(currentTask);
-                                            return;
-                                        }
-                                        const previousTask = currentTask.previousElementSibling;
-                                        if (previousTask && previousTask.classList.contains("todo-item")) {
-                                            event.preventDefault();
-                                            mergeWithPreviousTask(currentLabel, currentTask);
-                                        }
+                                    if (event.key === "Backspace") {
+                                        handleTodoBackspace(event);
                                     }
                                 });
 
@@ -1859,7 +2084,10 @@ fun NoteEditorScreen(
                         onClick = {
                             showImageSourceDialog = false
                             onPickerStateChange(true)
-                            galleryImageLauncher.launch(arrayOf("image/*"))
+                            runCatching { galleryImageLauncher.launch(arrayOf("image/*")) }.onFailure {
+                                onPickerStateChange(false)
+                                Toast.makeText(context, AppLanguage.text(context, "Could not open image picker.", "تعذّر فتح معرض الصور."), Toast.LENGTH_SHORT).show()
+                            }
                         }
                     ) {
                         Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = AmoledPalette.Success)
@@ -1874,7 +2102,10 @@ fun NoteEditorScreen(
                         onClick = {
                             showImageSourceDialog = false
                             onPickerStateChange(true)
-                            cameraImageLauncher.launch(null)
+                            runCatching { cameraImageLauncher.launch(null) }.onFailure {
+                                onPickerStateChange(false)
+                                Toast.makeText(context, AppLanguage.text(context, "No camera app available.", "لا يوجد تطبيق كاميرا متاح."), Toast.LENGTH_SHORT).show()
+                            }
                         }
                     ) {
                         Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = AmoledPalette.Accent)

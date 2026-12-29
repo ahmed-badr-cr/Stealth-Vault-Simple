@@ -51,8 +51,8 @@ class PanicSensor(
     private val onPanicTriggered: () -> Unit
 ) : SensorEventListener {
 
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as SensorManager
-    private val accelerometer: Sensor? = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+    private val accelerometer: Sensor? = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
     @Volatile private var flipEnabled = true
     @Volatile private var shakeEnabled = true
@@ -83,19 +83,19 @@ class PanicSensor(
             stop()
             return
         }
-        sensorManager.unregisterListener(this)
+        sensorManager?.unregisterListener(this)
         wasFaceUp = false
         faceDownReadings = 0
         shakeCount = 0
         firstShakeElapsed = 0L
         isShakePulseActive = false
         accelerometer?.let {
-            sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
     }
 
     fun stop() {
-        sensorManager.unregisterListener(this)
+        sensorManager?.unregisterListener(this)
         wasFaceUp = false
         faceDownReadings = 0
         shakeCount = 0
@@ -120,13 +120,13 @@ class PanicSensor(
         val gForce = sqrt(gX * gX + gY * gY + gZ * gZ)
 
         if (flipEnabled) {
-            // رصد أن الهاتف كان في وضع معتدل أولاً (حتى لا يغلق أثناء الاستلقاء على السرير)
-            if (z > 2.5f) {
+            // رصد أن الهاتف كان في وضع معتدل أو قائم بشكل طبيعي أولاً (حتى يعمل القلب من الوضع الرأسي ولا يغلق أثناء الاستلقاء مقلوبًا)
+            if (z > 1.5f || (z > -3.0f && abs(y) > 4.5f)) {
                 wasFaceUp = true
                 faceDownReadings = 0
             }
 
-            // 1. Flip Face Down: يتطلب انتقالاً فعلياً من وضع معتدل إلى مقلوب بالكامل لـ 3 قراءات متتالية
+            // 1. Flip Face Down: يتطلب انتقالاً فعلياً من وضع معتدل/قائم إلى مقلوب بالكامل لـ 3 قراءات متتالية
             if (wasFaceUp && z < -8.8f && abs(x) < 3.5f && abs(y) < 3.5f && gForce in 0.8f..1.25f) {
                 faceDownReadings++
                 if (faceDownReadings >= 3) {

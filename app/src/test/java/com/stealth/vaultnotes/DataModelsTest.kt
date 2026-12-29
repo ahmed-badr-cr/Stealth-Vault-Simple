@@ -514,6 +514,33 @@ class DataModelsTest {
         assertTrue(hasNoteEditorChanges(saved, "My Note", "<div>Hello world</div>", "Hello world", false, "rtl", true))
     }
 
+    @Test
+    fun sanitizeEditorHtml_stripsSvgDetailsSrcdocAndNestedScripts() {
+        val svgPayload = """<svg onload="alert(1)"><script>evil()</script></svg><p>safe</p>"""
+        val sanitizedSvg = sanitizeEditorHtml(svgPayload)
+        assertFalse(sanitizedSvg.contains("svg", ignoreCase = true))
+        assertFalse(sanitizedSvg.contains("onload", ignoreCase = true))
+        assertTrue(sanitizedSvg.contains("<p>safe</p>"))
+
+        val detailsPayload = """<details open ontoggle="alert(1)">secret</details>"""
+        val sanitizedDetails = sanitizeEditorHtml(detailsPayload)
+        assertFalse(sanitizedDetails.contains("details", ignoreCase = true))
+        assertFalse(sanitizedDetails.contains("ontoggle", ignoreCase = true))
+
+        val quoteAdjacentHandler = """<img src="x"onerror="alert(1)" />"""
+        val sanitizedImg = sanitizeEditorHtml(quoteAdjacentHandler)
+        assertFalse(sanitizedImg.contains("onerror", ignoreCase = true))
+
+        val svgDataUri = """<img src="data:image/svg+xml,<svg onload=alert(1)>" />"""
+        val sanitizedDataUri = sanitizeEditorHtml(svgDataUri)
+        assertFalse(sanitizedDataUri.contains("image/svg+xml", ignoreCase = true))
+
+        val nestedScript = "<scr<script>ipt>alert(1)</scr</script>ipt><b>ok</b>"
+        val sanitizedNested = sanitizeEditorHtml(nestedScript)
+        assertFalse(sanitizedNested.contains("<script", ignoreCase = true))
+        assertTrue(sanitizedNested.contains("<b>ok</b>"))
+    }
+
 }
 
 
