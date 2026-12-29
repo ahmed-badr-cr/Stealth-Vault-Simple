@@ -541,6 +541,71 @@ class DataModelsTest {
         assertTrue(sanitizedNested.contains("<b>ok</b>"))
     }
 
+    @Test
+    fun combineClipboardHtmlItems_preservesHtmlEscapesPlainAndRespectsLimit() {
+        assertEquals("", combineClipboardHtmlItems(emptyList()))
+        assertEquals(
+            "",
+            combineClipboardHtmlItems(listOf(null to "plain only", "" to "also plain"))
+        )
+
+        val singleHtml = "<h1>Title</h1><p><b>Bold</b> text</p>"
+        assertEquals(
+            singleHtml,
+            combineClipboardHtmlItems(listOf(singleHtml to "Title\nBold text"))
+        )
+
+        val mixed = combineClipboardHtmlItems(
+            listOf(
+                "<p><b>First</b></p>" to "First",
+                null to "a <script>&\"b\"\n\nsecond"
+            )
+        )
+        assertEquals(
+            "<p><b>First</b></p><div>a &lt;script&gt;&amp;\"b\"</div><div><br></div><div>second</div>",
+            mixed
+        )
+
+        assertEquals(
+            "",
+            combineClipboardHtmlItems(listOf("<p>hello world</p>" to "hello world"), maxLength = 10)
+        )
+    }
+
+    @Test
+    fun sanitizeEditorHtml_preservesRichPastedFormattingAndTables() {
+        val rich = """
+            <h1>Heading</h1>
+            <p dir="rtl" style="text-align: right;"><b>Bold</b> <i>Italic</i> <u>Under</u> <s>Strike</s> <font size="5">Big</font></p>
+            <ul><li>Item</li></ul>
+            <blockquote>Quote</blockquote>
+            <pre><code>val x = 1</code></pre>
+            <table><tbody><tr><th>Col</th><td>Val</td></tr></tbody></table>
+            <a href="https://example.com" onclick="alert(1)">Link</a>
+            <a href="javascript:alert(1)">BadLink</a>
+            <img src="data:image/png;base64,AAAA" />
+            <script>evil()</script>
+        """.trimIndent()
+        val sanitized = sanitizeEditorHtml(rich)
+        assertTrue(sanitized.contains("<h1>Heading</h1>"))
+        assertTrue(sanitized.contains("""<p dir="rtl" style="text-align: right;">"""))
+        assertTrue(sanitized.contains("<b>Bold</b>"))
+        assertTrue(sanitized.contains("<i>Italic</i>"))
+        assertTrue(sanitized.contains("<u>Under</u>"))
+        assertTrue(sanitized.contains("<s>Strike</s>"))
+        assertTrue(sanitized.contains("""<font size="5">Big</font>"""))
+        assertTrue(sanitized.contains("<ul><li>Item</li></ul>"))
+        assertTrue(sanitized.contains("<blockquote>Quote</blockquote>"))
+        assertTrue(sanitized.contains("<pre><code>val x = 1</code></pre>"))
+        assertTrue(sanitized.contains("<table><tbody><tr><th>Col</th><td>Val</td></tr></tbody></table>"))
+        assertTrue(sanitized.contains("<a href=\"https://example.com\""))
+        assertTrue(sanitized.contains(">Link</a>"))
+        assertTrue(sanitized.contains("""<img src="data:image/png;base64,AAAA" />"""))
+        assertFalse(sanitized.contains("<script", ignoreCase = true))
+        assertFalse(sanitized.contains("onclick", ignoreCase = true))
+        assertFalse(sanitized.contains("javascript:", ignoreCase = true))
+    }
+
 }
 
 
