@@ -1103,21 +1103,23 @@ fun SecretVaultScreen(
     }
 
     editingSecretNote?.let { secretNote ->
-        NoteEditorScreen(
-            activity = activity,
-            printContext = printContext,
-            note = secretNote,
-            onSave = { saved ->
-                val finalNote = saved.copy(isSecret = true)
-                val ok = saveSecretNotesMutation { latest -> latest.toMutableList().apply { val index = indexOfFirst { it.id == saved.id }; if (index >= 0) this[index] = finalNote else add(0, finalNote) } }
-                if (!ok) throw IllegalStateException("Private note save failed")
-            },
-            onMoveToTrash = if (secretNotes.any { it.id == secretNote.id }) { { editingSecretNote = null; moveSecretNoteToTrash(secretNote) } } else null,
-            onBack = { editingSecretNote = null },
-            isPrivateNote = true,
-            discardIfEmpty = secretNote.id !in secretNotes.map { it.id },
-            onPickerStateChange = onPickerStateChange
-        )
+        key(secretNote.id) {
+            NoteEditorScreen(
+                activity = activity,
+                printContext = printContext,
+                note = secretNote,
+                onSave = { saved ->
+                    val finalNote = saved.copy(isSecret = true)
+                    val ok = saveSecretNotesMutation { latest -> latest.toMutableList().apply { val index = indexOfFirst { it.id == saved.id }; if (index >= 0) this[index] = finalNote else add(0, finalNote) } }
+                    if (!ok) throw IllegalStateException("Private note save failed")
+                },
+                onMoveToTrash = if (secretNotes.any { it.id == secretNote.id }) { { editingSecretNote = null; moveSecretNoteToTrash(secretNote) } } else null,
+                onBack = { editingSecretNote = null },
+                isPrivateNote = true,
+                discardIfEmpty = secretNote.id !in secretNotes.map { it.id },
+                onPickerStateChange = onPickerStateChange
+            )
+        }
         return
     }
 
@@ -1662,8 +1664,11 @@ Box {
                                                 }
                                             }
                                             Spacer(Modifier.height(4.dp))
+                                            val cardPreview = remember(note.id, note.updatedAt, note.plainTextPreview) {
+                                                buildNoteCardPreview(note.plainTextPreview)
+                                            }
                                             Text(
-                                                note.plainTextPreview.ifBlank { AppLanguage.text(context, "Empty note...", "ملاحظة فارغة...") },
+                                                cardPreview.ifBlank { AppLanguage.text(context, "Empty note...", "ملاحظة فارغة...") },
                                                 color = AmoledPalette.TextSecondary,
                                                 maxLines = 2,
                                                 overflow = TextOverflow.Ellipsis,
@@ -1672,8 +1677,11 @@ Box {
                                             Spacer(Modifier.height(6.dp))
                                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                                 val daysLeft = daysRemainingInTrash(note.trashedAt)
+                                                val formattedDate = remember(note.updatedAt, currentLanguage) {
+                                                    dateFormatter.format(Date(note.updatedAt))
+                                                }
                                                 Text(
-                                                    dateFormatter.format(Date(note.updatedAt)) + if (showSecretTrash) AppLanguage.text(context, " • ${daysLeft}d left", " • متبقي $daysLeft يوم") else "",
+                                                    formattedDate + if (showSecretTrash) AppLanguage.text(context, " • ${daysLeft}d left", " • متبقي $daysLeft يوم") else "",
                                                     color = AmoledPalette.TextSecondary,
                                                     fontSize = 12.sp,
                                                     maxLines = 1,

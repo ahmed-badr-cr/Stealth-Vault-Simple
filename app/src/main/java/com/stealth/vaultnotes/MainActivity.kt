@@ -557,43 +557,45 @@ fun StealthNotesApp(
 
     // 3. لو فاتح ملاحظة في المحرر المتقدم
     activeNoteForEdit?.let { note ->
-        NoteEditorScreen(
-            activity = activity,
-            printContext = printContext,
-            note = note,
-            onSave = { updated ->
-                val saved = mutatePublicNotes { current ->
-                    val list = current.toMutableList()
-                    val idx = list.indexOfFirst { it.id == updated.id }
-                    if (idx >= 0) list[idx] = updated else list.add(0, updated)
-                    list
-                }
-                if (!saved) throw IllegalStateException("Failed to save public note")
-            },
-            onMoveToTrash = if (publicNotes.any { it.id == note.id }) {
-                {
-                    scope.launch {
-                        val movedAt = System.currentTimeMillis()
-                        val saved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = true, trashedAt = movedAt) else it } }
-                        if (saved) {
-                            activeNoteForEdit = null
-                            newNoteId = null
-                            snackbarHostState.currentSnackbarData?.dismiss()
-                            val result = snackbarHostState.showSnackbar(
-                                message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
-                                actionLabel = AppLanguage.text(context, "Undo", "تراجع"), duration = SnackbarDuration.Short
-                            )
-                            if (result == SnackbarResult.ActionPerformed) {
-                                val restored = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
-                                if (!restored) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                            }
-                        } else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+        key(note.id) {
+            NoteEditorScreen(
+                activity = activity,
+                printContext = printContext,
+                note = note,
+                onSave = { updated ->
+                    val saved = mutatePublicNotes { current ->
+                        val list = current.toMutableList()
+                        val idx = list.indexOfFirst { it.id == updated.id }
+                        if (idx >= 0) list[idx] = updated else list.add(0, updated)
+                        list
                     }
-                }
-            } else null,
-            onBack = { activeNoteForEdit = null; newNoteId = null },
-            discardIfEmpty = note.id == newNoteId,
-        )
+                    if (!saved) throw IllegalStateException("Failed to save public note")
+                },
+                onMoveToTrash = if (publicNotes.any { it.id == note.id }) {
+                    {
+                        scope.launch {
+                            val movedAt = System.currentTimeMillis()
+                            val saved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = true, trashedAt = movedAt) else it } }
+                            if (saved) {
+                                activeNoteForEdit = null
+                                newNoteId = null
+                                snackbarHostState.currentSnackbarData?.dismiss()
+                                val result = snackbarHostState.showSnackbar(
+                                    message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
+                                    actionLabel = AppLanguage.text(context, "Undo", "تراجع"), duration = SnackbarDuration.Short
+                                )
+                                if (result == SnackbarResult.ActionPerformed) {
+                                    val restored = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
+                                    if (!restored) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                                }
+                            } else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                } else null,
+                onBack = { activeNoteForEdit = null; newNoteId = null },
+                discardIfEmpty = note.id == newNoteId,
+            )
+        }
         return
     }
 
@@ -1026,8 +1028,11 @@ fun StealthNotesApp(
                                     }
                                 }
                                 Spacer(Modifier.height(8.dp))
+                                val cardPreview = remember(note.id, note.updatedAt, note.plainTextPreview) {
+                                    buildNoteCardPreview(note.plainTextPreview)
+                                }
                                 Text(
-                                    text = note.plainTextPreview.ifBlank { AppLanguage.text(context, "Empty note...", "ملاحظة فارغة...") },
+                                    text = cardPreview.ifBlank { AppLanguage.text(context, "Empty note...", "ملاحظة فارغة...") },
                                     color = AmoledPalette.TextSecondary,
                                     fontSize = 13.sp,
                                     lineHeight = 19.sp,
@@ -1037,8 +1042,11 @@ fun StealthNotesApp(
                                 Spacer(Modifier.height(12.dp))
                                 Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                                     val daysLeft = daysRemainingInPublicTrash(note.trashedAt)
+                                    val formattedDate = remember(note.updatedAt, currentLanguage) {
+                                        dateFormatter.format(Date(note.updatedAt))
+                                    }
                                     Text(
-                                        dateFormatter.format(Date(note.updatedAt)) + if (inTrash) AppLanguage.text(context, " • " + daysLeft + "d left", " • متبقي " + daysLeft + " يوم") else "",
+                                        formattedDate + if (inTrash) AppLanguage.text(context, " • " + daysLeft + "d left", " • متبقي " + daysLeft + " يوم") else "",
                                         color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f),
                                         maxLines = 1, overflow = TextOverflow.Ellipsis
                                     )
