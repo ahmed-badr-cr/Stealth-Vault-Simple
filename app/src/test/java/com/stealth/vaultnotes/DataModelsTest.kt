@@ -453,5 +453,67 @@ class DataModelsTest {
         assertEquals("https://note.local/a_b_c/", buildNoteBaseUrl("a/b?c"))
     }
 
+    @Test
+    fun hasNoteEditorChanges_returnsFalseWhenUntouchedOrReverted() {
+        val saved = NoteSavedSnapshot(
+            title = "My Note",
+            htmlContent = "<div>Hello</div>",
+            plainText = "Hello",
+            isPinned = false,
+            textDirection = "rtl"
+        )
+        assertFalse(
+            hasNoteEditorChanges(
+                saved = saved,
+                currentTitle = "My Note",
+                currentHtml = "<div>Hello</div>",
+                currentPlainText = "Hello",
+                currentIsPinned = false,
+                currentTextDirection = "rtl",
+                bodyEditedInSession = false
+            )
+        )
+        // Even if WebView normalized markup without any user edit, it must not count as changed.
+        assertFalse(
+            hasNoteEditorChanges(
+                saved = saved,
+                currentTitle = "My Note",
+                currentHtml = "<div>Hello<br></div>",
+                currentPlainText = "Hello",
+                currentIsPinned = false,
+                currentTextDirection = "rtl",
+                bodyEditedInSession = false
+            )
+        )
+        // Reverted body edit returns false.
+        assertFalse(
+            hasNoteEditorChanges(
+                saved = saved,
+                currentTitle = "My Note",
+                currentHtml = "<div>Hello</div>",
+                currentPlainText = "Hello",
+                currentIsPinned = false,
+                currentTextDirection = "rtl",
+                bodyEditedInSession = true
+            )
+        )
+    }
+
+    @Test
+    fun hasNoteEditorChanges_detectsTitlePinDirectionAndBodyEdits() {
+        val saved = NoteSavedSnapshot(
+            title = "My Note",
+            htmlContent = "<div>Hello</div>",
+            plainText = "Hello",
+            isPinned = false,
+            textDirection = "rtl"
+        )
+        assertTrue(hasNoteEditorChanges(saved, "Edited", "<div>Hello</div>", "Hello", false, "rtl", false))
+        assertTrue(hasNoteEditorChanges(saved, "My Note", "<div>Hello</div>", "Hello", true, "rtl", false))
+        assertTrue(hasNoteEditorChanges(saved, "My Note", "<div>Hello</div>", "Hello", false, "ltr", false))
+        assertTrue(hasNoteEditorChanges(saved, "My Note", "<div>Hello world</div>", "Hello world", false, "rtl", true))
+    }
+
 }
+
 

@@ -153,6 +153,30 @@ internal fun sanitizeEditorHtml(raw: String): String {
     return safe
 }
 
+internal data class NoteSavedSnapshot(
+    val title: String,
+    val htmlContent: String,
+    val plainText: String,
+    val isPinned: Boolean,
+    val textDirection: String
+)
+
+internal fun hasNoteEditorChanges(
+    saved: NoteSavedSnapshot,
+    currentTitle: String,
+    currentHtml: String,
+    currentPlainText: String,
+    currentIsPinned: Boolean,
+    currentTextDirection: String,
+    bodyEditedInSession: Boolean
+): Boolean {
+    if (currentTitle != saved.title) return true
+    if (currentIsPinned != saved.isPinned) return true
+    if (currentTextDirection != saved.textDirection) return true
+    if (!bodyEditedInSession) return false
+    return currentHtml != saved.htmlContent || currentPlainText != saved.plainText
+}
+
 private fun formatReadingTime(context: Context, seconds: Int): String {
     val value = seconds.coerceAtLeast(0)
     if (value < 60) return AppLanguage.text(context, "~" + value + "s", "نحو " + value + "ث")
@@ -181,6 +205,7 @@ fun NoteEditorScreen(
     val scope = rememberCoroutineScope()
     val saveMutex = remember(note.id) { Mutex() }
 
+    val initialDirection = remember(note.id) { if (note.textDirection == "ltr") "ltr" else "rtl" }
     var title by remember(note.id) { mutableStateOf(note.title) }
     var wordCount by remember(note.id) { mutableIntStateOf(countWordsFast(note.plainTextPreview)) }
     var charCount by remember(note.id) { mutableIntStateOf(note.plainTextPreview.length) }
@@ -191,8 +216,8 @@ fun NoteEditorScreen(
     var showHighlightPicker by remember(note.id) { mutableStateOf(false) }
     var showImageSourceDialog by remember(note.id) { mutableStateOf(false) }
     var showPrivatePdfWarning by remember(note.id) { mutableStateOf(false) }
-    var textDirection by remember(note.id) { mutableStateOf(if (note.textDirection == "ltr") "ltr" else "rtl") }
-    var alignState by remember(note.id) { mutableIntStateOf(if (note.textDirection == "ltr") 2 else 0) } // 0: Right, 1: Center, 2: Left
+    var textDirection by remember(note.id) { mutableStateOf(initialDirection) }
+    var alignState by remember(note.id) { mutableIntStateOf(if (initialDirection == "ltr") 2 else 0) } // 0: Right, 1: Center, 2: Left
     var isBoldActive by remember(note.id) { mutableStateOf(false) }
     var isItalicActive by remember(note.id) { mutableStateOf(false) }
     var isUnderlineActive by remember(note.id) { mutableStateOf(false) }
@@ -209,6 +234,18 @@ fun NoteEditorScreen(
     val initialSafeHtml = remember(note.id) { sanitizeEditorHtml(note.htmlContent) }
     val latestHtml = remember(note.id) { AtomicReference(note.htmlContent) }
     val latestPlainText = remember(note.id) { AtomicReference(note.plainTextPreview) }
+    val lastSavedSnapshot = remember(note.id) {
+        AtomicReference(
+            NoteSavedSnapshot(
+                title = note.title,
+                htmlContent = note.htmlContent,
+                plainText = note.plainTextPreview,
+                isPinned = note.isPinned,
+                textDirection = initialDirection
+            )
+        )
+    }
+    val hasBodyChangesSinceSave = remember(note.id) { AtomicBoolean(false) }
     val isDisposed = remember(note.id) { AtomicBoolean(false) }
     val isWebViewDestroyed = remember(note.id) { AtomicBoolean(false) }
 
@@ -367,12 +404,41 @@ fun NoteEditorScreen(
         }
     }
 
+    fun hasUnsavedChanges(): Boolean = hasNoteEditorChanges(
+        saved = lastSavedSnapshot.get(),
+        currentTitle = title,
+        currentHtml = latestHtml.get(),
+        currentPlainText = latestPlainText.get(),
+        currentIsPinned = isPinned,
+        currentTextDirection = textDirection,
+        bodyEditedInSession = hasBodyChangesSinceSave.get()
+    )
+
+    fun recordSavedSnapshot(savedNote: NoteItem) {
+        lastSavedSnapshot.set(
+            NoteSavedSnapshot(
+                title = title,
+                htmlContent = savedNote.htmlContent,
+                plainText = savedNote.plainTextPreview,
+                isPinned = savedNote.isPinned,
+                textDirection = savedNote.textDirection
+            )
+        )
+        hasBodyChangesSinceSave.set(false)
+        val editorView = webViewRef
+        if (editorView != null && !isDisposed.get()) {
+            editorView.evaluateJavascript("if (typeof markEditorSaved === 'function') markEditorSaved();", null)
+        }
+    }
+
     fun persistAndExitAfterFlush() {
         scope.launch {
             saveMutex.withLock {
                 try {
                     if (discardIfEmpty && !hasBeenPersisted && !hasMeaningfulContent()) { onBack(); return@withLock }
-                    onSave(buildUpdatedNote()); hasBeenPersisted = true
+                    if (hasBeenPersisted && !hasUnsavedChanges()) { onBack(); return@withLock }
+                    val updated = buildUpdatedNote()
+                    onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
                     Toast.makeText(context, AppLanguage.text(context, "Note saved successfully ✅", "تم حفظ الملاحظة بنجاح ✅"), Toast.LENGTH_SHORT).show()
                     onBack()
                 } catch (e: CancellationException) { throw e
@@ -389,7 +455,12 @@ fun NoteEditorScreen(
             scope.launch {
                 saveMutex.withLock {
                     try {
-                        onSave(buildUpdatedNote()); hasBeenPersisted = true
+                        if (hasBeenPersisted && !hasUnsavedChanges()) {
+                            Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
+                            return@withLock
+                        }
+                        val updated = buildUpdatedNote()
+                        onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
                         Toast.makeText(context, AppLanguage.text(context, "Note saved ✅", "تم حفظ الملاحظة ✅"), Toast.LENGTH_SHORT).show()
                     } catch (e: CancellationException) { throw e
                     } catch (_: Exception) {
@@ -506,12 +577,14 @@ fun NoteEditorScreen(
     val saveDraftOnPause by rememberUpdatedState {
         if (isSaving || isDisposed.get() || (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked())) return@rememberUpdatedState
         val persistDraft: () -> Unit = {
-            if (!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) {
+            if ((!discardIfEmpty || hasBeenPersisted || hasMeaningfulContent()) && (!hasBeenPersisted || hasUnsavedChanges())) {
                 activity.lifecycleScope.launch(NonCancellable) {
                     saveMutex.withLock {
                         try {
                             if (isPrivateNote && !SecurityCrypto.isVaultSessionUnlocked()) return@withLock
-                            onSave(buildUpdatedNote()); hasBeenPersisted = true
+                            if (hasBeenPersisted && !hasUnsavedChanges()) return@withLock
+                            val updated = buildUpdatedNote()
+                            onSave(updated); hasBeenPersisted = true; recordSavedSnapshot(updated)
                         } catch (_: VaultSessionLockedException) {
                         } catch (_: CancellationException) {
                         } catch (_: Exception) {
@@ -844,10 +917,11 @@ fun NoteEditorScreen(
                             }
 
                             @JavascriptInterface
-                            fun onContentChanged(html: String, text: String, words: Int, chars: Int, hasContent: Boolean) {
+                            fun onContentChanged(html: String, text: String, words: Int, chars: Int, hasContent: Boolean, bodyChanged: Boolean) {
                                 if (isDisposed.get()) return
                                 latestHtml.set(html)
                                 latestPlainText.set(text)
+                                hasBodyChangesSinceSave.set(bodyChanged)
                                 mainHandler.post {
                                     if (isDisposed.get()) return@post
                                     val safeWords = words.coerceAtLeast(0)
@@ -1125,6 +1199,8 @@ fun NoteEditorScreen(
                                 let savedSelectionRange = null;
                                 let pendingFontSize = null;
                                 let editorDirty = false;
+                                let hasUserEditedBody = false;
+                                let lastSavedRenderedHtml = "";
 
                                 function saveCurrentSelection() {
                                     const selection = window.getSelection();
@@ -1164,6 +1240,7 @@ fun NoteEditorScreen(
                                 }
                                 function scheduleEditorSync(delayMs) {
                                     editorDirty = true;
+                                    hasUserEditedBody = true;
                                     if (editorSyncTimer !== null) clearTimeout(editorSyncTimer);
                                     editorSyncTimer = setTimeout(function() {
                                         editorSyncTimer = null;
@@ -1171,6 +1248,7 @@ fun NoteEditorScreen(
                                     }, delayMs);
                                 }
                                 function notifyEditorChanged(debounce) {
+                                    hasUserEditedBody = true;
                                     if (debounce) {
                                         scheduleStatsUpdate(false);
                                         scheduleEditorSync(1200);
@@ -1179,13 +1257,21 @@ fun NoteEditorScreen(
                                     if (editorSyncTimer !== null) { clearTimeout(editorSyncTimer); editorSyncTimer = null; }
                                     if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
                                     editorDirty = false;
+                                    const serialized = serializeEditorHtml();
                                     const plain = extractPlainText(editor);
                                     const words = countWordsFast(plain);
                                     const hasContent = words > 0 || plain.trim().length > 0 || hasEmbeddedMedia();
-                                    AndroidBridge.onContentChanged(serializeEditorHtml(), plain, words, plain.length, hasContent);
+                                    const bodyChanged = serialized !== lastSavedRenderedHtml;
+                                    AndroidBridge.onContentChanged(serialized, plain, words, plain.length, hasContent, bodyChanged);
                                 }
                                 function flushEditorChanges() {
+                                    if (!hasUserEditedBody) return;
                                     notifyEditorChanged(false);
+                                }
+                                function markEditorSaved() {
+                                    lastSavedRenderedHtml = serializeEditorHtml();
+                                    hasUserEditedBody = false;
+                                    editorDirty = false;
                                 }
                                 function syncFormattingState(fromFontSizeAction) {
                                     if (isScrolling && !fromFontSizeAction) return;
@@ -1644,6 +1730,8 @@ fun NoteEditorScreen(
                                 }
 
                                 normalizeTodoTasks();
+                                lastSavedRenderedHtml = serializeEditorHtml();
+                                hasUserEditedBody = false;
                                 pushStatsOnly();
                                 syncFormattingState();
 
