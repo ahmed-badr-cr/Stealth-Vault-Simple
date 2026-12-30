@@ -606,6 +606,302 @@ class DataModelsTest {
         assertFalse(sanitized.contains("javascript:", ignoreCase = true))
     }
 
+    @Test
+    fun normalizeClipboardComparisonText_normalizesLineEndingsNbspAndWhitespace() {
+        assertEquals("", normalizeClipboardComparisonText(null))
+        assertEquals("", normalizeClipboardComparisonText(""))
+        assertEquals("", normalizeClipboardComparisonText("  \u00A0\r\n\t  "))
+        assertEquals(
+            "Hello World\nSecond line",
+            normalizeClipboardComparisonText("  Hello\u00A0World\r\nSecond\u00A0line\r  ")
+        )
+    }
+
+    @Test
+    fun internalNoteClipboard_preservesRichHtmlForPublicAndMatchingPrivateScope() {
+        InternalNoteClipboard.clear()
+        val listHtml = "<ul><li><b>First</b></li><li>Second</li></ul>"
+
+        // Public -> Public
+        InternalNoteClipboard.store(
+            html = listHtml,
+            plainText = "First\nSecond",
+            isPrivateNote = false,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 1L,
+            isVaultUnlocked = false
+        )
+        assertEquals(
+            listHtml,
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "First\r\nSecond",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = false,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 1L,
+                isVaultUnlocked = false
+            )
+        )
+        // Public -> Primary and Public -> Decoy are permitted.
+        assertEquals(
+            listHtml,
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = " First\nSecond ",
+                systemClipboardPlainText = "First\r\nSecond",
+                requireSystemMatch = true,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 2L,
+                isVaultUnlocked = true
+            )
+        )
+        assertEquals(
+            listHtml,
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "First\nSecond",
+                systemClipboardPlainText = "First\nSecond",
+                requireSystemMatch = true,
+                isPrivateNote = true,
+                vaultMode = VaultMode.DECOY,
+                sessionGeneration = 3L,
+                isVaultUnlocked = true
+            )
+        )
+
+        // Primary -> Primary same session
+        val boldHtml = "<b>Primary secret</b>"
+        InternalNoteClipboard.store(
+            html = boldHtml,
+            plainText = "Primary secret",
+            isPrivateNote = true,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 10L,
+            isVaultUnlocked = true
+        )
+        assertEquals(
+            boldHtml,
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Primary secret",
+                systemClipboardPlainText = "Primary secret",
+                requireSystemMatch = true,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 10L,
+                isVaultUnlocked = true
+            )
+        )
+
+        // Decoy -> Decoy same session
+        val decoyHtml = "<ol><li><i>Decoy item</i></li></ol>"
+        InternalNoteClipboard.store(
+            html = decoyHtml,
+            plainText = "Decoy item",
+            isPrivateNote = true,
+            vaultMode = VaultMode.DECOY,
+            sessionGeneration = 11L,
+            isVaultUnlocked = true
+        )
+        assertEquals(
+            decoyHtml,
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Decoy item",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.DECOY,
+                sessionGeneration = 11L,
+                isVaultUnlocked = true
+            )
+        )
+        InternalNoteClipboard.clear()
+    }
+
+    @Test
+    fun internalNoteClipboard_enforcesVaultIsolationAndSessionLockInvalidation() {
+        InternalNoteClipboard.clear()
+
+        // Ignore private store when vault is locked.
+        InternalNoteClipboard.store(
+            html = "<b>Locked</b>",
+            plainText = "Locked",
+            isPrivateNote = true,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 5L,
+            isVaultUnlocked = false
+        )
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Locked",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 5L,
+                isVaultUnlocked = true
+            )
+        )
+
+        // Store primary private payload with unsafe script tag to verify sanitization.
+        InternalNoteClipboard.store(
+            html = "<script>alert(1)</script><b>Secret</b>",
+            plainText = "Secret",
+            isPrivateNote = true,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 7L,
+            isVaultUnlocked = true
+        )
+        // Primary -> Public blocked.
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Secret",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = false,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = true
+            )
+        )
+        // Primary -> Decoy blocked.
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Secret",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.DECOY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = true
+            )
+        )
+        // Mismatched plain text rejected.
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Other",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = true
+            )
+        )
+        // System clipboard mismatch when requireSystemMatch = true rejected.
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Secret",
+                systemClipboardPlainText = "Different external text",
+                requireSystemMatch = true,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = true
+            )
+        )
+        // Sanitized value returned when scope and session match.
+        val resolved = InternalNoteClipboard.resolveHtml(
+            pastedPlainText = "Secret",
+            systemClipboardPlainText = "Secret",
+            requireSystemMatch = true,
+            isPrivateNote = true,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 7L,
+            isVaultUnlocked = true
+        )
+        assertFalse(resolved.contains("<script", ignoreCase = true))
+        assertTrue(resolved.contains("<b>Secret</b>"))
+
+        // Vault lock clears stored private entry even if later unlocked with same generation.
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Secret",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = false
+            )
+        )
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Secret",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 7L,
+                isVaultUnlocked = true
+            )
+        )
+
+        // Session generation bump clears stored private entry.
+        InternalNoteClipboard.store(
+            html = "<b>Gen8</b>",
+            plainText = "Gen8",
+            isPrivateNote = true,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 8L,
+            isVaultUnlocked = true
+        )
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Gen8",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 9L,
+                isVaultUnlocked = true
+            )
+        )
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "Gen8",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = true,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 8L,
+                isVaultUnlocked = true
+            )
+        )
+
+        // Oversized payload ignored.
+        val oversizedHtml = "<b>" + "a".repeat(InternalNoteClipboard.MAX_HTML_LEN + 10) + "</b>"
+        InternalNoteClipboard.store(
+            html = oversizedHtml,
+            plainText = "big",
+            isPrivateNote = false,
+            vaultMode = VaultMode.PRIMARY,
+            sessionGeneration = 9L,
+            isVaultUnlocked = false
+        )
+        assertEquals(
+            "",
+            InternalNoteClipboard.resolveHtml(
+                pastedPlainText = "big",
+                systemClipboardPlainText = null,
+                requireSystemMatch = false,
+                isPrivateNote = false,
+                vaultMode = VaultMode.PRIMARY,
+                sessionGeneration = 9L,
+                isVaultUnlocked = false
+            )
+        )
+        InternalNoteClipboard.clear()
+    }
+
 }
 
 
