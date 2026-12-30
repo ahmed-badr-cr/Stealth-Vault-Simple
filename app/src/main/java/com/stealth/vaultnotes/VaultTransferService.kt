@@ -70,10 +70,10 @@ data class VaultTransferProgress(
         get() = if (total <= 0) 0 else (processed.coerceIn(0, total) * 100) / total
 
     val currentItemNumber: Int
-        get() = when {
-            total <= 0 -> 0
-            processed >= total -> total
-            else -> processed + 1
+        get() {
+            if (total <= 0) return 0
+            val safeProcessed = processed.coerceIn(0, total)
+            return if (safeProcessed >= total) total else safeProcessed + 1
         }
 }
 
