@@ -34,6 +34,7 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -761,8 +762,20 @@ fun SecretVaultScreen(
     var diagnosticReportText by remember { mutableStateOf("") }
     var diagnosticReportFileName by remember { mutableStateOf("") }
     var diagnosticStorageLocation by remember { mutableStateOf("") }
-    var isBusy by remember { mutableStateOf(false) }
-    var busyMessage by remember { mutableStateOf("") }
+    val globalTransferProgress by VaultTransferManager.progressFlow.collectAsState()
+    val activeTransferProgress = globalTransferProgress.visibleForMode(vaultMode)
+    var isPreparingTransfer by remember(vaultMode) { mutableStateOf(false) }
+    var preparingOperation by remember(vaultMode) { mutableStateOf<String?>(null) }
+    var preparingTotalCount by remember(vaultMode) { mutableIntStateOf(0) }
+    var hasFallbackActiveTransfer by remember(vaultMode) { mutableStateOf(false) }
+    var hadActiveTransfer by remember(vaultMode) { mutableStateOf(false) }
+    val isTransferBusy = isPreparingTransfer || activeTransferProgress != null || hasFallbackActiveTransfer
+    LaunchedEffect(activeTransferProgress?.transferId) {
+        if (activeTransferProgress != null) {
+            hadActiveTransfer = true
+            hasFallbackActiveTransfer = false
+        }
+    }
     val newPassFocus = remember { FocusRequester() }
     val confirmPassFocus = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
@@ -863,6 +876,8 @@ fun SecretVaultScreen(
                 val succeeded = intent?.getBooleanExtra("success", false) == true
                 val operation = intent?.getStringExtra("operation").orEmpty()
                 val originalsRemaining = intent?.getIntExtra("originalsRemaining", 0) ?: 0
+                val completedCount = intent?.getIntExtra(VaultTransferService.EXTRA_COMPLETED_COUNT, -1) ?: -1
+                val totalCount = intent?.getIntExtra(VaultTransferService.EXTRA_TOTAL_COUNT, -1) ?: -1
                 scope.launch {
                     withContext(Dispatchers.IO) {
                         runCatching { VaultTransferManager.recoverPending(context) }
@@ -870,12 +885,17 @@ fun SecretVaultScreen(
                     if (!SecurityCrypto.isVaultSessionUnlocked() || SecurityCrypto.getActiveVaultMode() != vaultMode) return@launch
                     vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }
                     hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
-                    isBusy = false
-                    busyMessage = ""
+                    hasFallbackActiveTransfer = false
+                    hadActiveTransfer = false
                     selectedIds.clear()
                     val message = when {
                         operation == "IMPORT" && originalsRemaining > 0 && succeeded -> AppLanguage.text(context, "Files were copied into the vault, but $originalsRemaining original file(s) could not be deleted automatically. Please remove them manually.", "تم نسخ الملفات إلى الخزنة، لكن تعذّر حذف $originalsRemaining ملفًا أصليًا تلقائيًا من الجهاز. يُرجى حذفها يدويًا.")
                         operation == "IMPORT" && originalsRemaining > 0 -> AppLanguage.text(context, "Import finished with incomplete items, and $originalsRemaining original file(s) could not be deleted automatically.", "انتهى الاستيراد مع وجود ملفات لم تكتمل، وتعذّر حذف $originalsRemaining ملفًا أصليًا تلقائيًا.")
+                        operation == "EXPORT" && totalCount == 1 && completedCount >= 0 && succeeded -> AppLanguage.text(context, "File restored to device.", "تم إخراج الملف إلى الجهاز بنجاح.")
+                        operation == "EXPORT" && totalCount > 1 && completedCount >= 0 && succeeded -> AppLanguage.text(context, "Restored $completedCount of $totalCount files to device.", "تم إخراج $completedCount من $totalCount ملفات إلى الجهاز بنجاح.")
+                        operation == "EXPORT" && totalCount > 0 && completedCount >= 0 && !succeeded -> AppLanguage.text(context, "Restored $completedCount of $totalCount files; remaining items were kept in the vault.", "تم إخراج $completedCount من $totalCount ملفات؛ الملفات المتبقية ما زالت محفوظة داخل الخزنة.")
+                        operation == "IMPORT" && originalsRemaining == 0 && totalCount == 1 && completedCount >= 0 && succeeded -> AppLanguage.text(context, "File moved to vault.", "تم نقل الملف إلى الخزنة بنجاح.")
+                        operation == "IMPORT" && originalsRemaining == 0 && totalCount > 1 && completedCount >= 0 && succeeded -> AppLanguage.text(context, "Moved $completedCount of $totalCount files to vault.", "تم نقل $completedCount من $totalCount ملفات إلى الخزنة بنجاح.")
                         else -> if (AppLanguage.getLanguage(context) == AppLanguage.ARABIC) { if (succeeded) "اكتملت عملية نقل الملفات في الخلفية." else "انتهت عملية النقل مع وجود ملفات لم تكتمل؛ النسخ الأصلية المحفوظة داخل الخزنة لم تُحذف." } else { if (succeeded) "The background file transfer is complete." else "The transfer ended with incomplete items; remaining vault originals were kept." }
                     }
                     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
@@ -900,9 +920,9 @@ fun SecretVaultScreen(
         }
     }
     LaunchedEffect(Unit) {
-        if (SecurityCrypto.hasActiveTransfers(vaultMode)) {
-            isBusy = true
-            busyMessage = AppLanguage.text(context, "Background transfer in progress...", "جارٍ تنفيذ عملية النقل في الخلفية...")
+        if (SecurityCrypto.hasActiveTransfers(vaultMode) && VaultTransferManager.progressFlow.value.visibleForMode(vaultMode) == null) {
+            hasFallbackActiveTransfer = true
+            hadActiveTransfer = true
         }
         reloadVaultData(VaultMediaType.PHOTO)
         currentSubFolder = "General"
@@ -911,8 +931,19 @@ fun SecretVaultScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 val active = SecurityCrypto.hasActiveTransfers(vaultMode)
-                if (isBusy && !active) { isBusy = false; busyMessage = ""; if (SecurityCrypto.isVaultSessionUnlocked() && SecurityCrypto.getActiveVaultMode() == vaultMode) scope.launch { vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }; hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode) } }
-                else if (!isBusy && active) { isBusy = true; busyMessage = AppLanguage.text(context, "Background transfer in progress...", "جارٍ تنفيذ عملية النقل في الخلفية...") }
+                val liveModeProgress = VaultTransferManager.progressFlow.value.visibleForMode(vaultMode)
+                hasFallbackActiveTransfer = active && liveModeProgress == null
+                if (active) {
+                    hadActiveTransfer = true
+                } else if (!isPreparingTransfer && hadActiveTransfer) {
+                    hadActiveTransfer = false
+                    if (SecurityCrypto.isVaultSessionUnlocked() && SecurityCrypto.getActiveVaultMode() == vaultMode) {
+                        scope.launch {
+                            vaultFilesMutex.withLock { vaultFiles = withContext(Dispatchers.IO) { StorageRepository.loadVaultFiles(context, vaultMode) } }
+                            hasVaultReadError = StorageRepository.hasVaultStorageReadError(vaultMode)
+                        }
+                    }
+                }
             }
         }
         activity.lifecycle.addObserver(observer)
@@ -937,7 +968,7 @@ fun SecretVaultScreen(
     }
 
     BackHandler(enabled = activeViewerIndex == null && activePdfItem == null && editingSecretNote == null) {
-        if (isBusy) return@BackHandler
+        if (isTransferBusy) return@BackHandler
         when {
             selectedIds.isNotEmpty() -> selectedIds.clear()
             currentTab == 4 -> currentTab = 0
@@ -962,75 +993,68 @@ fun SecretVaultScreen(
                 else -> VaultMediaType.DOCUMENT
             }
             val targetFolder = currentSubFolder
-            isBusy = true
-            busyMessage = AppLanguage.text(
-                context,
-                "Preparing ${uris.size} file(s)...",
-                "جارٍ تجهيز ${uris.size} ملفًا..."
-            )
+            isPreparingTransfer = true
+            preparingOperation = "IMPORT"
+            preparingTotalCount = uris.size
             scope.launch {
-                val persistableUris = withContext(Dispatchers.IO) {
-                    uris.filter { uri ->
-                        try {
-                            context.contentResolver.takePersistableUriPermission(
-                                uri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-                            )
-                            true
-                        } catch (_: Exception) {
+                try {
+                    val persistableUris = withContext(Dispatchers.IO) {
+                        uris.filter { uri ->
                             try {
                                 context.contentResolver.takePersistableUriPermission(
                                     uri,
-                                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                                 )
                                 true
                             } catch (_: Exception) {
-                                false
+                                try {
+                                    context.contentResolver.takePersistableUriPermission(
+                                        uri,
+                                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                    )
+                                    true
+                                } catch (_: Exception) {
+                                    false
+                                }
                             }
                         }
                     }
-                }
-                if (persistableUris.isEmpty()) {
-                    isBusy = false
-                    busyMessage = ""
-                    Toast.makeText(
-                        context,
-                        AppLanguage.text(context, "The selected provider did not grant background file access. No files were moved.", "مصدر الملفات لم يمنح صلاحية الوصول في الخلفية. لم يتم نقل أي ملفات."),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-                if (!SecurityCrypto.isVaultSessionUnlocked() || SecurityCrypto.getActiveVaultMode() != vaultMode) {
-                    withContext(Dispatchers.IO) {
-                        persistableUris.forEach { VaultTransferManager.releaseImportUriPermission(context, it) }
+                    if (persistableUris.isEmpty()) {
+                        Toast.makeText(
+                            context,
+                            AppLanguage.text(context, "The selected provider did not grant background file access. No files were moved.", "مصدر الملفات لم يمنح صلاحية الوصول في الخلفية. لم يتم نقل أي ملفات."),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
                     }
-                    isBusy = false
-                    busyMessage = ""
-                    return@launch
-                }
-                busyMessage = AppLanguage.text(
-                    context,
-                    "Moving ${persistableUris.size} file(s) into the vault...",
-                    "جارٍ نقل ${persistableUris.size} ملفًا إلى الخزنة..."
-                )
-                val started = VaultTransferManager.startImport(context, persistableUris, targetType, targetFolder)
-                if (!started) {
-                    withContext(Dispatchers.IO) {
-                        persistableUris.forEach { VaultTransferManager.releaseImportUriPermission(context, it) }
+                    if (!SecurityCrypto.isVaultSessionUnlocked() || SecurityCrypto.getActiveVaultMode() != vaultMode) {
+                        withContext(Dispatchers.IO) {
+                            persistableUris.forEach { VaultTransferManager.releaseImportUriPermission(context, it) }
+                        }
+                        return@launch
                     }
-                    isBusy = false
-                    busyMessage = ""
-                    Toast.makeText(
-                        context,
-                        AppLanguage.text(context, "Could not start background import. Originals were kept.", "تعذّر بدء الاستيراد في الخلفية. تم الاحتفاظ بالملفات الأصلية."),
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else if (persistableUris.size < uris.size) {
-                    Toast.makeText(
-                        context,
-                        AppLanguage.text(context, "Some selected files could not receive persistent access and were skipped.", "تعذّر منح صلاحية دائمة لبعض الملفات المحددة، لذلك تم تخطيها."),
-                        Toast.LENGTH_LONG
-                    ).show()
+                    preparingTotalCount = persistableUris.size
+                    val started = VaultTransferManager.startImport(context, persistableUris, targetType, targetFolder)
+                    if (!started) {
+                        withContext(Dispatchers.IO) {
+                            persistableUris.forEach { VaultTransferManager.releaseImportUriPermission(context, it) }
+                        }
+                        Toast.makeText(
+                            context,
+                            AppLanguage.text(context, "Could not start background import. Originals were kept.", "تعذّر بدء الاستيراد في الخلفية. تم الاحتفاظ بالملفات الأصلية."),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else if (persistableUris.size < uris.size) {
+                        Toast.makeText(
+                            context,
+                            AppLanguage.text(context, "Some selected files could not receive persistent access and were skipped.", "تعذّر منح صلاحية دائمة لبعض الملفات المحددة، لذلك تم تخطيها."),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                } finally {
+                    isPreparingTransfer = false
+                    preparingOperation = null
+                    preparingTotalCount = 0
                 }
             }
         }
@@ -1043,62 +1067,63 @@ fun SecretVaultScreen(
         pendingRestoreItems = emptyList()
         if (treeUri != null && itemsToRestore.isNotEmpty()) {
             val grantFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-            isBusy = true
-            busyMessage = AppLanguage.text(
-                context,
-                "Restoring ${itemsToRestore.size} file(s)...",
-                "جارٍ استعادة ${itemsToRestore.size} ملفًا..."
-            )
+            isPreparingTransfer = true
+            preparingOperation = "EXPORT"
+            preparingTotalCount = itemsToRestore.size
             scope.launch {
-                val persisted = withContext(Dispatchers.IO) {
-                    try {
-                        context.contentResolver.takePersistableUriPermission(treeUri, grantFlags)
-                        true
-                    } catch (_: Exception) {
-                        false
+                try {
+                    val persisted = withContext(Dispatchers.IO) {
+                        try {
+                            context.contentResolver.takePersistableUriPermission(treeUri, grantFlags)
+                            true
+                        } catch (_: Exception) {
+                            false
+                        }
                     }
-                }
-                if (!persisted) {
-                    isBusy = false
-                    busyMessage = ""
-                    Toast.makeText(
-                        context,
-                        AppLanguage.text(context, "The destination did not grant persistent access. Files remain in the vault.", "المجلد المحدد لم يمنح صلاحية دائمة. الملفات ما زالت داخل الخزنة."),
-                        Toast.LENGTH_LONG
-                    ).show()
-                    return@launch
-                }
-                if (!SecurityCrypto.isVaultSessionUnlocked() || SecurityCrypto.getActiveVaultMode() != vaultMode) {
-                    isBusy = false
-                    busyMessage = ""
-                    return@launch
-                }
-                val started = VaultTransferManager.startExport(context, itemsToRestore, treeUri)
-                if (!started) {
-                    isBusy = false
-                    busyMessage = ""
-                    Toast.makeText(
-                        context,
-                        AppLanguage.text(context, "Could not start background export. Files remain in the vault.", "تعذّر بدء الإخراج في الخلفية. الملفات ما زالت داخل الخزنة."),
-                        Toast.LENGTH_LONG
-                    ).show()
-                } else {
-                    withContext(Dispatchers.IO) {
-                        val previousUri = restoreLocationPrefs.getString(restoreTreeUriKey, null)
-                        val otherModeUri = restoreLocationPrefs.getString(otherRestoreTreeUriKey, null)
-                        restoreLocationPrefs.edit().putString(restoreTreeUriKey, treeUri.toString()).apply()
-                        if (!previousUri.isNullOrBlank() && previousUri != treeUri.toString() && previousUri != otherModeUri) {
-                            runCatching {
-                                context.contentResolver.releasePersistableUriPermission(Uri.parse(previousUri), grantFlags)
+                    if (!persisted) {
+                        Toast.makeText(
+                            context,
+                            AppLanguage.text(context, "The destination did not grant persistent access. Files remain in the vault.", "المجلد المحدد لم يمنح صلاحية دائمة. الملفات ما زالت داخل الخزنة."),
+                            Toast.LENGTH_LONG
+                        ).show()
+                        return@launch
+                    }
+                    if (!SecurityCrypto.isVaultSessionUnlocked() || SecurityCrypto.getActiveVaultMode() != vaultMode) {
+                        return@launch
+                    }
+                    val started = VaultTransferManager.startExport(context, itemsToRestore, treeUri)
+                    if (!started) {
+                        Toast.makeText(
+                            context,
+                            AppLanguage.text(context, "Could not start background export. Files remain in the vault.", "تعذّر بدء الإخراج في الخلفية. الملفات ما زالت داخل الخزنة."),
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            val previousUri = restoreLocationPrefs.getString(restoreTreeUriKey, null)
+                            val otherModeUri = restoreLocationPrefs.getString(otherRestoreTreeUriKey, null)
+                            restoreLocationPrefs.edit().putString(restoreTreeUriKey, treeUri.toString()).apply()
+                            if (!previousUri.isNullOrBlank() && previousUri != treeUri.toString() && previousUri != otherModeUri) {
+                                runCatching {
+                                    context.contentResolver.releasePersistableUriPermission(Uri.parse(previousUri), grantFlags)
+                                }
                             }
                         }
                     }
+                } finally {
+                    isPreparingTransfer = false
+                    preparingOperation = null
+                    preparingTotalCount = 0
                 }
             }
         }
     }
 
     fun launchImportPicker(mimeTypes: Array<String>) {
+        if (isTransferBusy) {
+            onPickerStateChange(false)
+            return
+        }
         onPickerStateChange(true)
         runCatching { safImportLauncher.launch(mimeTypes) }.onFailure {
             onPickerStateChange(false)
@@ -1107,6 +1132,11 @@ fun SecretVaultScreen(
     }
 
     fun launchRestorePicker() {
+        if (isTransferBusy) {
+            onPickerStateChange(false)
+            pendingRestoreItems = emptyList()
+            return
+        }
         val savedUri = restoreLocationPrefs.getString(restoreTreeUriKey, null)
         val initialUri = savedUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
         runCatching { safRestoreLauncher.launch(initialUri) }.onFailure {
@@ -1520,7 +1550,7 @@ Box {
             )
         },
         floatingActionButton = {
-            if (currentTab in 0..3 && !(currentTab == 3 && showSecretTrash) && !isLoadingVault && !hasVaultReadError && !isBusy) {
+            if (currentTab in 0..3 && !(currentTab == 3 && showSecretTrash) && !isLoadingVault && !hasVaultReadError && !isTransferBusy) {
                 FloatingActionButton(
                     shape = RoundedCornerShape(18.dp),
                     containerColor = AmoledPalette.Accent,
@@ -2056,21 +2086,154 @@ Box {
         }
     }
 
-    if (isBusy) {
+    if (isTransferBusy) {
+        val progress = activeTransferProgress
+        val headerTitle = when {
+            progress != null && progress.operation == "EXPORT" && progress.total == 1 ->
+                AppLanguage.text(context, "Restoring file to device...", "جارٍ إخراج الملف إلى الجهاز...")
+            progress != null && progress.operation == "EXPORT" ->
+                AppLanguage.text(context, "Restoring files to device...", "جارٍ إخراج الملفات إلى الجهاز...")
+            progress != null && progress.operation == "IMPORT" && progress.total == 1 ->
+                AppLanguage.text(context, "Moving file into vault...", "جارٍ نقل الملف إلى الخزنة...")
+            progress != null && progress.operation == "IMPORT" ->
+                AppLanguage.text(context, "Moving files into vault...", "جارٍ نقل الملفات إلى الخزنة...")
+            preparingOperation == "EXPORT" && preparingTotalCount == 1 ->
+                AppLanguage.text(context, "Preparing file to restore...", "جارٍ تجهيز الملف للإخراج...")
+            preparingOperation == "EXPORT" && preparingTotalCount > 1 ->
+                AppLanguage.text(context, "Preparing $preparingTotalCount files to restore...", "جارٍ تجهيز $preparingTotalCount ملفات للإخراج...")
+            preparingOperation == "IMPORT" && preparingTotalCount == 1 ->
+                AppLanguage.text(context, "Preparing file...", "جارٍ تجهيز الملف...")
+            preparingOperation == "IMPORT" && preparingTotalCount > 1 ->
+                AppLanguage.text(context, "Preparing $preparingTotalCount files...", "جارٍ تجهيز $preparingTotalCount ملفات...")
+            else ->
+                AppLanguage.text(context, "Background transfer in progress...", "جارٍ تنفيذ عملية النقل في الخلفية...")
+        }
         Box(
-            modifier = Modifier.fillMaxSize().background(AmoledPalette.Canvas.copy(alpha = 0.78f)).clickable(
+            modifier = Modifier.fillMaxSize().background(AmoledPalette.Canvas.copy(alpha = 0.80f)).clickable(
                 interactionSource = remember { MutableInteractionSource() }, indication = null, onClick = {}
             ),
             contentAlignment = Alignment.Center
         ) {
-            Card(shape = AmoledCardShape, border = BorderStroke(1.dp, AmoledPalette.Border), colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card)) {
-                Row(
-                    modifier = Modifier.padding(20.dp),
-                    verticalAlignment = Alignment.CenterVertically
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp).widthIn(max = 360.dp),
+                shape = AmoledCardShape,
+                border = BorderStroke(1.dp, AmoledPalette.Border),
+                colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card)
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
-                    CircularProgressIndicator(color = AmoledPalette.Accent, modifier = Modifier.size(28.dp))
-                    Spacer(Modifier.width(16.dp))
-                    Text(busyMessage, color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Medium)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(
+                            color = AmoledPalette.Accent,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Text(
+                            headerTitle,
+                            color = AmoledPalette.TextPrimary,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 15.sp
+                        )
+                    }
+                    if (progress != null && progress.total > 1) {
+                        val animatedFraction by animateFloatAsState(
+                            targetValue = progress.fraction,
+                            label = "vault_transfer_progress"
+                        )
+                        LinearProgressIndicator(
+                            progress = { animatedFraction },
+                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                            color = AmoledPalette.Accent,
+                            trackColor = AmoledPalette.Border
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)),
+                            color = AmoledPalette.Accent,
+                            trackColor = AmoledPalette.Border
+                        )
+                    }
+                    if (progress != null && progress.total > 0) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val counterText = when {
+                                progress.failed > 0 ->
+                                    AppLanguage.text(
+                                        context,
+                                        "Processed ${progress.processed} / ${progress.total}",
+                                        "تمت معالجة ${ltrIsolate("${progress.processed} / ${progress.total}")}"
+                                    )
+                                progress.operation == "EXPORT" ->
+                                    AppLanguage.text(
+                                        context,
+                                        "Restored ${progress.completed} / ${progress.total}",
+                                        "تم إخراج ${ltrIsolate("${progress.completed} / ${progress.total}")}"
+                                    )
+                                else ->
+                                    AppLanguage.text(
+                                        context,
+                                        "Moved ${progress.completed} / ${progress.total}",
+                                        "تم نقل ${ltrIsolate("${progress.completed} / ${progress.total}")}"
+                                    )
+                            }
+                            Text(
+                                counterText,
+                                color = AmoledPalette.Accent,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 14.sp
+                            )
+                            if (progress.total > 1) {
+                                Text(
+                                    ltrIsolate("${progress.percent}%"),
+                                    color = AmoledPalette.TextSecondary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp
+                                )
+                            }
+                        }
+                        val statusText = when {
+                            progress.processed >= progress.total ->
+                                AppLanguage.text(context, "Finalizing...", "جارٍ إنهاء العملية...")
+                            progress.total == 1 && progress.operation == "EXPORT" ->
+                                AppLanguage.text(context, "Extracting file (1 / 1)...", "جارٍ استخراج الملف الآن (${ltrIsolate("1 / 1")})...")
+                            progress.total == 1 ->
+                                AppLanguage.text(context, "Moving file (1 / 1)...", "جارٍ نقل الملف الآن (${ltrIsolate("1 / 1")})...")
+                            progress.operation == "EXPORT" ->
+                                AppLanguage.text(
+                                    context,
+                                    "Restoring file ${progress.currentItemNumber} of ${progress.total}...",
+                                    "جارٍ إخراج الملف رقم ${progress.currentItemNumber} من ${progress.total}..."
+                                )
+                            else ->
+                                AppLanguage.text(
+                                    context,
+                                    "Moving file ${progress.currentItemNumber} of ${progress.total}...",
+                                    "جارٍ نقل الملف رقم ${progress.currentItemNumber} من ${progress.total}..."
+                                )
+                        }
+                        Text(
+                            statusText,
+                            color = AmoledPalette.TextSecondary,
+                            fontSize = 12.sp
+                        )
+                        if (progress.failed > 0) {
+                            Text(
+                                AppLanguage.text(
+                                    context,
+                                    "${progress.failed} file(s) could not be transferred",
+                                    "تعذّر إتمام ${progress.failed} ملفات حتى الآن"
+                                ),
+                                color = AmoledPalette.PinAmber,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
                 }
             }
         }
