@@ -2,6 +2,7 @@ package com.stealth.vaultnotes
 
 import android.annotation.SuppressLint
 import androidx.activity.ComponentActivity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
@@ -192,6 +193,96 @@ internal fun combineClipboardHtmlItems(
         if (sb.length > maxLength) return ""
     }
     return sb.toString()
+}
+
+internal fun normalizeClipboardComparisonText(raw: String?): String {
+    if (raw.isNullOrEmpty()) return ""
+    return raw
+        .replace("\r\n", "\n")
+        .replace('\r', '\n')
+        .replace('\u00A0', ' ')
+        .trim()
+}
+
+internal data class InternalClipboardSnapshot(
+    val html: String,
+    val normalizedPlainText: String,
+    val scope: String,
+    val sessionGeneration: Long
+)
+
+internal object InternalNoteClipboard {
+    const val MAX_HTML_LEN = 250_000
+    const val MAX_PLAIN_LEN = 50_000
+
+    private val lock = Any()
+    private var snapshot: InternalClipboardSnapshot? = null
+
+    fun store(
+        html: String,
+        plainText: String,
+        isPrivateNote: Boolean,
+        vaultMode: VaultMode,
+        sessionGeneration: Long,
+        isVaultUnlocked: Boolean
+    ) {
+        if (html.isBlank()) return
+        val normalizedPlain = normalizeClipboardComparisonText(plainText)
+        if (normalizedPlain.isEmpty()) return
+        if (html.length > MAX_HTML_LEN || normalizedPlain.length > MAX_PLAIN_LEN) return
+        if (isPrivateNote && !isVaultUnlocked) return
+        val safeHtml = sanitizeEditorHtml(html)
+        if (safeHtml.isBlank() || safeHtml.length > MAX_HTML_LEN) return
+        val scope = if (isPrivateNote) vaultMode.name else "PUBLIC"
+        val gen = if (isPrivateNote) sessionGeneration else -1L
+        synchronized(lock) {
+            snapshot = InternalClipboardSnapshot(
+                html = safeHtml,
+                normalizedPlainText = normalizedPlain,
+                scope = scope,
+                sessionGeneration = gen
+            )
+        }
+    }
+
+    fun resolveHtml(
+        pastedPlainText: String?,
+        systemClipboardPlainText: String?,
+        requireSystemMatch: Boolean,
+        isPrivateNote: Boolean,
+        vaultMode: VaultMode,
+        sessionGeneration: Long,
+        isVaultUnlocked: Boolean
+    ): String {
+        val normalizedPasted = normalizeClipboardComparisonText(pastedPlainText)
+        if (normalizedPasted.isEmpty()) return ""
+        synchronized(lock) {
+            val current = snapshot ?: return ""
+            if (current.scope != "PUBLIC") {
+                if (!isVaultUnlocked || current.sessionGeneration != sessionGeneration) {
+                    snapshot = null
+                    return ""
+                }
+                if (!isPrivateNote || current.scope != vaultMode.name) {
+                    return ""
+                }
+            }
+            if (current.normalizedPlainText != normalizedPasted) return ""
+            if (requireSystemMatch) {
+                val normalizedSystem = normalizeClipboardComparisonText(systemClipboardPlainText)
+                if (normalizedSystem.isNotEmpty() && normalizedSystem != normalizedPasted) {
+                    return ""
+                }
+            }
+            return current.html
+        }
+    }
+
+    fun clear() {
+        synchronized(lock) {
+            snapshot = null
+        }
+    }
 }
 
 internal data class NoteSavedSnapshot(
@@ -1069,9 +1160,7 @@ fun NoteEditorScreen(
                                 return initialSafeHtml
                             }
 
-                            @JavascriptInterface
-                            fun getClipboardPlainText(): String {
-                                if (isDisposed.get()) return ""
+                            private fun readSystemClipboardPlainText(): String {
                                 return try {
                                     val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                         ?: return ""
@@ -1088,6 +1177,57 @@ fun NoteEditorScreen(
                                     sb.toString()
                                 } catch (_: Exception) {
                                     ""
+                                }
+                            }
+
+                            @JavascriptInterface
+                            fun getClipboardPlainText(): String {
+                                if (isDisposed.get()) return ""
+                                return readSystemClipboardPlainText()
+                            }
+
+                            @JavascriptInterface
+                            fun storeInternalRichClipboard(html: String?, plainText: String?) {
+                                if (isDisposed.get()) return
+                                InternalNoteClipboard.store(
+                                    html = html.orEmpty(),
+                                    plainText = plainText.orEmpty(),
+                                    isPrivateNote = isPrivateNote,
+                                    vaultMode = SecurityCrypto.getActiveVaultMode(),
+                                    sessionGeneration = SecurityCrypto.getSessionGeneration(),
+                                    isVaultUnlocked = SecurityCrypto.isVaultSessionUnlocked()
+                                )
+                            }
+
+                            @JavascriptInterface
+                            fun getInternalRichClipboardHtml(plainText: String?, requireSystemMatch: Boolean): String {
+                                if (isDisposed.get()) return ""
+                                val systemPlain = if (requireSystemMatch) readSystemClipboardPlainText() else null
+                                return InternalNoteClipboard.resolveHtml(
+                                    pastedPlainText = plainText,
+                                    systemClipboardPlainText = systemPlain,
+                                    requireSystemMatch = requireSystemMatch,
+                                    isPrivateNote = isPrivateNote,
+                                    vaultMode = SecurityCrypto.getActiveVaultMode(),
+                                    sessionGeneration = SecurityCrypto.getSessionGeneration(),
+                                    isVaultUnlocked = SecurityCrypto.isVaultSessionUnlocked()
+                                )
+                            }
+
+                            @JavascriptInterface
+                            fun writeSystemClipboardFallback(html: String?, plainText: String?) {
+                                if (isDisposed.get()) return
+                                try {
+                                    val clipboard = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        ?: return
+                                    val safeHtml = sanitizeEditorHtml(html.orEmpty())
+                                    val clip = if (safeHtml.isNotBlank()) {
+                                        ClipData.newHtmlText("Note", plainText.orEmpty(), safeHtml)
+                                    } else {
+                                        ClipData.newPlainText("Note", plainText.orEmpty())
+                                    }
+                                    clipboard.setPrimaryClip(clip)
+                                } catch (_: Exception) {
                                 }
                             }
 
@@ -1857,12 +1997,53 @@ fun NoteEditorScreen(
                                     UL: 1, OL: 1, LI: 1, BLOCKQUOTE: 1, PRE: 1, HR: 1,
                                     TABLE: 1, THEAD: 1, TBODY: 1, TFOOT: 1, TR: 1, TH: 1, TD: 1
                                 };
+                                const PASTE_CONTAINER_ONLY_TAGS = {
+                                    UL: 1, OL: 1, TABLE: 1, THEAD: 1, TBODY: 1, TFOOT: 1, TR: 1
+                                };
                                 const PASTE_DIV_MAP_TAGS = {
                                     SECTION: 1, ARTICLE: 1, MAIN: 1, HEADER: 1, FOOTER: 1,
                                     ASIDE: 1, FIGURE: 1, FIGCAPTION: 1, DD: 1
                                 };
                                 const PASTE_HEADING_TAGS = { H1: 1, H2: 1, H3: 1, H4: 1, H5: 1, H6: 1 };
                                 const PASTE_ALLOWED_ALIGNS = { left: 1, right: 1, center: 1, justify: 1, start: 1, end: 1 };
+                                const BLOCK_CONTENT_SELECTOR = 'ul, ol, li, .todo-item, div, p, h1, h2, h3, h4, h5, h6, blockquote, pre, table, hr';
+
+                                function normalizeClipboardCompareText(str) {
+                                    return normalizeLineEndings(str).replace(/\u00A0/g, ' ').trim();
+                                }
+
+                                function hasInlineOpts(opts) {
+                                    return !!(opts && (opts.bold || opts.italic || opts.underline || opts.strike || opts.fontSizeLevel || opts.textColor || opts.bgColor));
+                                }
+
+                                function mergeInheritedInline(inherited, localOpts, resets) {
+                                    const base = inherited || {};
+                                    const local = localOpts || {};
+                                    const r = resets || {};
+                                    const merged = {
+                                        bold: r.weightIsNormal ? false : !!(local.bold || base.bold),
+                                        italic: r.styleIsNormal ? false : !!(local.italic || base.italic),
+                                        underline: r.decoIsNone ? false : !!(local.underline || base.underline),
+                                        strike: r.decoIsNone ? false : !!(local.strike || base.strike),
+                                        fontSizeLevel: local.fontSizeLevel || base.fontSizeLevel || null,
+                                        textColor: local.textColor || base.textColor || null,
+                                        bgColor: local.bgColor || base.bgColor || null
+                                    };
+                                    return hasInlineOpts(merged) ? merged : null;
+                                }
+
+                                function hasBlockDescendant(el) {
+                                    if (!el || el.nodeType !== Node.ELEMENT_NODE) return false;
+                                    const kids = el.children;
+                                    for (let i = 0; i < kids.length; i++) {
+                                        const child = kids[i];
+                                        const tag = (child.tagName || '').toUpperCase();
+                                        if (PASTE_KEEP_BLOCK_TAGS[tag] || PASTE_DIV_MAP_TAGS[tag] || tag === 'DT') return true;
+                                        if (child.classList && (child.classList.contains('todo-item') || child.hasAttribute('data-todo-item'))) return true;
+                                        if (hasBlockDescendant(child)) return true;
+                                    }
+                                    return false;
+                                }
 
                                 function isSafePasteHref(href) {
                                     if (!href) return false;
@@ -1900,16 +2081,17 @@ fun NoteEditorScreen(
                                     let nodeCount = 0;
                                     let aborted = false;
 
-                                    function appendChildren(source, target, inlineOnly) {
+                                    function appendChildren(source, target, inlineOnly, inherited) {
                                         const kids = source.childNodes;
                                         for (let i = 0; i < kids.length; i++) {
                                             if (aborted) return;
-                                            const sanitized = walkNode(kids[i], inlineOnly);
+                                            const sanitized = walkNode(kids[i], inlineOnly, inherited || null);
                                             if (sanitized) target.appendChild(sanitized);
                                         }
                                     }
 
                                     function applyInlineFormatting(contentFrag, opts) {
+                                        if (!opts || !hasInlineOpts(opts)) return contentFrag;
                                         let current = contentFrag;
                                         if (opts.bgColor || opts.textColor) {
                                             const span = document.createElement('span');
@@ -1928,7 +2110,33 @@ fun NoteEditorScreen(
                                         return current;
                                     }
 
-                                    function walkNode(node, inlineOnly) {
+                                    function normalizeListChildren(listEl) {
+                                        const nodes = Array.from(listEl.childNodes);
+                                        nodes.forEach(function(child) {
+                                            if (child.nodeType === Node.TEXT_NODE) {
+                                                if (!child.nodeValue || !child.nodeValue.trim()) {
+                                                    listEl.removeChild(child);
+                                                } else {
+                                                    const li = document.createElement('li');
+                                                    listEl.replaceChild(li, child);
+                                                    li.appendChild(child);
+                                                }
+                                                return;
+                                            }
+                                            if (child.nodeType !== Node.ELEMENT_NODE) {
+                                                listEl.removeChild(child);
+                                                return;
+                                            }
+                                            const childTag = (child.tagName || '').toUpperCase();
+                                            if (childTag !== 'LI' && childTag !== 'UL' && childTag !== 'OL') {
+                                                const li = document.createElement('li');
+                                                listEl.replaceChild(li, child);
+                                                li.appendChild(child);
+                                            }
+                                        });
+                                    }
+
+                                    function walkNode(node, inlineOnly, inherited) {
                                         if (aborted) return null;
                                         nodeCount++;
                                         if (nodeCount > MAX_RICH_PASTE_NODES) {
@@ -1936,7 +2144,11 @@ fun NoteEditorScreen(
                                             return null;
                                         }
                                         if (node.nodeType === Node.TEXT_NODE) {
-                                            return document.createTextNode(node.nodeValue || '');
+                                            const textNode = document.createTextNode(node.nodeValue || '');
+                                            if (inherited && (node.nodeValue || '').length > 0) {
+                                                return applyInlineFormatting(textNode, inherited);
+                                            }
+                                            return textNode;
                                         }
                                         if (node.nodeType !== Node.ELEMENT_NODE) {
                                             return null;
@@ -1957,11 +2169,11 @@ fun NoteEditorScreen(
                                                     todo.label.style.textDecoration = 'line-through';
                                                 }
                                                 if (rawLabel) {
-                                                    appendChildren(rawLabel, todo.label, true);
+                                                    appendChildren(rawLabel, todo.label, true, inherited);
                                                 } else {
                                                     for (let i = 0; i < node.childNodes.length; i++) {
                                                         if (node.childNodes[i] !== cb) {
-                                                            const c = walkNode(node.childNodes[i], true);
+                                                            const c = walkNode(node.childNodes[i], true, inherited);
                                                             if (c) todo.label.appendChild(c);
                                                         }
                                                     }
@@ -2018,10 +2230,15 @@ fun NoteEditorScreen(
                                             }
                                         }
 
+                                        const resets = {
+                                            weightIsNormal: weightIsNormal,
+                                            styleIsNormal: styleIsNormal,
+                                            decoIsNone: decoIsNone
+                                        };
+
                                         if (tag === 'A') {
                                             const innerFrag = document.createDocumentFragment();
-                                            appendChildren(node, innerFrag, true);
-                                            const formatted = applyInlineFormatting(innerFrag, {
+                                            const linkOpts = mergeInheritedInline(inherited, {
                                                 bold: weightIsBold,
                                                 italic: styleIsItalic,
                                                 underline: styleUnderline,
@@ -2029,7 +2246,9 @@ fun NoteEditorScreen(
                                                 fontSizeLevel: fontSizeLevel,
                                                 textColor: textColor,
                                                 bgColor: bgColor
-                                            });
+                                            }, resets);
+                                            appendChildren(node, innerFrag, true, null);
+                                            const formatted = applyInlineFormatting(innerFrag, linkOpts);
                                             const href = node.getAttribute('href') || '';
                                             if (isSafePasteHref(href)) {
                                                 const a = document.createElement('a');
@@ -2038,6 +2257,38 @@ fun NoteEditorScreen(
                                                 return a;
                                             }
                                             return formatted;
+                                        }
+
+                                        if (!inlineOnly && PASTE_CONTAINER_ONLY_TAGS[tag]) {
+                                            const containerEl = document.createElement(tag.toLowerCase());
+                                            const rawDir = String(node.getAttribute('dir') || (style && style.direction) || '').trim().toLowerCase();
+                                            if (rawDir === 'rtl' || rawDir === 'ltr') {
+                                                containerEl.setAttribute('dir', rawDir);
+                                            }
+                                            const rawAlign = String((style && style.textAlign) || node.getAttribute('align') || '').trim().toLowerCase();
+                                            if (PASTE_ALLOWED_ALIGNS[rawAlign]) {
+                                                containerEl.style.textAlign = rawAlign;
+                                            }
+                                            if (tag === 'OL') {
+                                                const startAttr = parseInt(node.getAttribute('start') || '', 10);
+                                                if (!Number.isNaN(startAttr) && startAttr > 0) {
+                                                    containerEl.setAttribute('start', String(startAttr));
+                                                }
+                                            }
+                                            const nextInherited = mergeInheritedInline(inherited, {
+                                                bold: weightIsBold,
+                                                italic: styleIsItalic,
+                                                underline: styleUnderline,
+                                                strike: styleStrike,
+                                                fontSizeLevel: fontSizeLevel,
+                                                textColor: textColor,
+                                                bgColor: bgColor
+                                            }, resets);
+                                            appendChildren(node, containerEl, false, nextInherited);
+                                            if (tag === 'UL' || tag === 'OL') {
+                                                normalizeListChildren(containerEl);
+                                            }
+                                            return containerEl;
                                         }
 
                                         if (!inlineOnly && (PASTE_KEEP_BLOCK_TAGS[tag] || PASTE_DIV_MAP_TAGS[tag] || tag === 'DT')) {
@@ -2052,7 +2303,8 @@ fun NoteEditorScreen(
                                             if (PASTE_ALLOWED_ALIGNS[rawAlign]) {
                                                 block.style.textAlign = rawAlign;
                                             }
-                                            if (bgColor && (outTag === 'td' || outTag === 'th' || outTag === 'blockquote' || outTag === 'pre')) {
+                                            const keepBlockBg = (outTag === 'td' || outTag === 'th' || outTag === 'blockquote' || outTag === 'pre');
+                                            if (bgColor && keepBlockBg) {
                                                 block.style.backgroundColor = bgColor;
                                             }
                                             if (outTag === 'td' || outTag === 'th') {
@@ -2062,26 +2314,31 @@ fun NoteEditorScreen(
                                                 if (!Number.isNaN(rs) && rs > 1) block.setAttribute('rowspan', String(Math.min(20, rs)));
                                             }
 
-                                            const innerFrag = document.createDocumentFragment();
-                                            appendChildren(node, innerFrag, false);
-                                            const wrapped = applyInlineFormatting(innerFrag, {
+                                            const blockOpts = mergeInheritedInline(inherited, {
                                                 bold: tag === 'DT' || weightIsBold,
                                                 italic: styleIsItalic,
                                                 underline: styleUnderline,
                                                 strike: styleStrike,
                                                 fontSizeLevel: fontSizeLevel,
                                                 textColor: textColor,
-                                                bgColor: (outTag === 'td' || outTag === 'th' || outTag === 'blockquote' || outTag === 'pre') ? null : bgColor
-                                            });
-                                            block.appendChild(wrapped);
+                                                bgColor: keepBlockBg ? null : bgColor
+                                            }, resets);
+
+                                            const innerFrag = document.createDocumentFragment();
+                                            if (hasBlockDescendant(node)) {
+                                                appendChildren(node, innerFrag, false, blockOpts);
+                                                block.appendChild(innerFrag);
+                                            } else {
+                                                appendChildren(node, innerFrag, false, null);
+                                                block.appendChild(applyInlineFormatting(innerFrag, blockOpts));
+                                            }
                                             return block;
                                         }
 
                                         if (inlineOnly && (PASTE_KEEP_BLOCK_TAGS[tag] || PASTE_DIV_MAP_TAGS[tag] || tag === 'DT')) {
                                             const frag = document.createDocumentFragment();
                                             const innerFrag = document.createDocumentFragment();
-                                            appendChildren(node, innerFrag, true);
-                                            const wrapped = applyInlineFormatting(innerFrag, {
+                                            const flatOpts = mergeInheritedInline(inherited, {
                                                 bold: tag === 'DT' || PASTE_HEADING_TAGS[tag] || weightIsBold,
                                                 italic: styleIsItalic,
                                                 underline: styleUnderline,
@@ -2089,27 +2346,21 @@ fun NoteEditorScreen(
                                                 fontSizeLevel: null,
                                                 textColor: textColor,
                                                 bgColor: bgColor
-                                            });
-                                            frag.appendChild(wrapped);
+                                            }, resets);
+                                            if (flatOpts) flatOpts.fontSizeLevel = null;
+                                            appendChildren(node, innerFrag, true, null);
+                                            frag.appendChild(applyInlineFormatting(innerFrag, flatOpts));
                                             if (frag.textContent && frag.textContent.length > 0 && node.nextSibling) {
                                                 frag.appendChild(document.createElement('br'));
                                             }
                                             return frag;
                                         }
 
-                                        const innerFrag = document.createDocumentFragment();
-                                        appendChildren(node, innerFrag, inlineOnly);
-
                                         const tagBold = (tag === 'B' || tag === 'STRONG') && !weightIsNormal;
                                         const tagItalic = (tag === 'I' || tag === 'EM') && !styleIsNormal;
                                         const tagUnderline = (tag === 'U' || tag === 'INS') && !decoIsNone;
                                         const tagStrike = (tag === 'S' || tag === 'DEL' || tag === 'STRIKE') && !decoIsNone;
-
-                                        let out = innerFrag;
-                                        if (tag === 'SUB' || tag === 'SUP' || tag === 'CODE') {
-                                            out = wrapWithTag(out, tag.toLowerCase());
-                                        }
-                                        out = applyInlineFormatting(out, {
+                                        const inlineOpts = mergeInheritedInline(inherited, {
                                             bold: tagBold || weightIsBold,
                                             italic: tagItalic || styleIsItalic,
                                             underline: tagUnderline || styleUnderline,
@@ -2117,13 +2368,46 @@ fun NoteEditorScreen(
                                             fontSizeLevel: fontSizeLevel,
                                             textColor: textColor,
                                             bgColor: bgColor
-                                        });
+                                        }, resets);
+
+                                        if (!inlineOnly && hasBlockDescendant(node)) {
+                                            const passFrag = document.createDocumentFragment();
+                                            appendChildren(node, passFrag, false, inlineOpts);
+                                            return passFrag;
+                                        }
+
+                                        const innerFrag = document.createDocumentFragment();
+                                        appendChildren(node, innerFrag, inlineOnly, null);
+
+                                        let out = innerFrag;
+                                        if (tag === 'SUB' || tag === 'SUP' || tag === 'CODE') {
+                                            out = wrapWithTag(out, tag.toLowerCase());
+                                        }
+                                        out = applyInlineFormatting(out, inlineOpts);
                                         return out;
                                     }
 
                                     const fragment = document.createDocumentFragment();
-                                    appendChildren(doc.body, fragment, !!flattenToInline);
+                                    appendChildren(doc.body, fragment, !!flattenToInline, null);
                                     if (aborted) return null;
+
+                                    if (!flattenToInline) {
+                                        const rootChildren = Array.from(fragment.childNodes);
+                                        let activeUl = null;
+                                        rootChildren.forEach(function(child) {
+                                            if (child.nodeType === Node.ELEMENT_NODE && child.tagName === 'LI') {
+                                                if (!activeUl) {
+                                                    activeUl = document.createElement('ul');
+                                                    fragment.insertBefore(activeUl, child);
+                                                }
+                                                activeUl.appendChild(child);
+                                            } else if (activeUl && child.nodeType === Node.TEXT_NODE && !(child.nodeValue || '').trim()) {
+                                                fragment.removeChild(child);
+                                            } else {
+                                                activeUl = null;
+                                            }
+                                        });
+                                    }
 
                                     const container = document.createElement('div');
                                     container.appendChild(fragment.cloneNode(true));
@@ -2138,15 +2422,121 @@ fun NoteEditorScreen(
                                     };
                                 }
 
+                                function fragmentHasBlockContent(frag) {
+                                    if (!frag) return false;
+                                    const temp = document.createElement('div');
+                                    temp.appendChild(frag.cloneNode(true));
+                                    return temp.querySelector(BLOCK_CONTENT_SELECTOR) !== null;
+                                }
+
+                                function isElementBlockForPaste(node) {
+                                    if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
+                                    const tag = (node.tagName || '').toUpperCase();
+                                    if (PASTE_KEEP_BLOCK_TAGS[tag] || PASTE_DIV_MAP_TAGS[tag]) return true;
+                                    return !!(node.classList && node.classList.contains('todo-item'));
+                                }
+
+                                function normalizeFragmentTopLevelBlocks(fragment) {
+                                    const kids = Array.from(fragment.childNodes);
+                                    let hasBlock = false;
+                                    let hasInline = false;
+                                    for (let i = 0; i < kids.length; i++) {
+                                        const c = kids[i];
+                                        if (isElementBlockForPaste(c)) {
+                                            hasBlock = true;
+                                        } else if (c.nodeType === Node.ELEMENT_NODE && c.tagName !== 'BR') {
+                                            hasInline = true;
+                                        } else if (c.nodeType === Node.TEXT_NODE && (c.nodeValue || '').trim().length > 0) {
+                                            hasInline = true;
+                                        }
+                                    }
+                                    if (!hasBlock || !hasInline) return;
+                                    const normalized = document.createDocumentFragment();
+                                    let pendingInline = null;
+                                    function flushInlineRun() {
+                                        if (!pendingInline) return;
+                                        const text = (pendingInline.textContent || '').trim();
+                                        const hasMedia = !!pendingInline.querySelector('img');
+                                        if (text.length > 0 || hasMedia) {
+                                            normalized.appendChild(pendingInline);
+                                        }
+                                        pendingInline = null;
+                                    }
+                                    kids.forEach(function(c) {
+                                        if (isElementBlockForPaste(c)) {
+                                            flushInlineRun();
+                                            normalized.appendChild(c);
+                                        } else {
+                                            if (c.nodeType === Node.ELEMENT_NODE && c.tagName === 'BR' && !pendingInline) {
+                                                if (c.parentNode) c.parentNode.removeChild(c);
+                                                return;
+                                            }
+                                            if (!pendingInline) pendingInline = document.createElement('div');
+                                            pendingInline.appendChild(c);
+                                        }
+                                    });
+                                    flushInlineRun();
+                                    fragment.appendChild(normalized);
+                                }
+
+                                function findLastMeaningfulChild(fragment) {
+                                    let node = fragment.lastChild;
+                                    while (node && node.nodeType === Node.TEXT_NODE && !(node.nodeValue || '').trim()) {
+                                        node = node.previousSibling;
+                                    }
+                                    return node || fragment.lastChild;
+                                }
+
+                                function hasMeaningfulDomFragment(frag) {
+                                    if (!frag) return false;
+                                    const temp = document.createElement('div');
+                                    temp.appendChild(frag.cloneNode(true));
+                                    return (temp.textContent || '').trim().length > 0 || temp.querySelector('img, input, hr, table') !== null;
+                                }
+
+                                function placeCaretAtEndOfInserted(node) {
+                                    if (!node || !editor.contains(node)) return;
+                                    if (node.nodeType === Node.ELEMENT_NODE) {
+                                        if (node.tagName === 'UL' || node.tagName === 'OL') {
+                                            const items = node.querySelectorAll('li');
+                                            if (items.length > 0) {
+                                                placeCaretAfterNode(items[items.length - 1]);
+                                                return;
+                                            }
+                                        }
+                                        if (node.classList && node.classList.contains('todo-item')) {
+                                            const label = getTodoLabel(node);
+                                            if (label) {
+                                                focusEditable(label, false);
+                                                return;
+                                            }
+                                        }
+                                        if (node.tagName === 'DIV' || node.tagName === 'P' || node.tagName === 'LI' || /^H[1-6]$/.test(node.tagName)) {
+                                            const selection = window.getSelection();
+                                            if (selection) {
+                                                const r = document.createRange();
+                                                r.selectNodeContents(node);
+                                                r.collapse(false);
+                                                selection.removeAllRanges();
+                                                selection.addRange(r);
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    placeCaretAfterNode(node);
+                                }
+
                                 function insertSanitizedRichPaste(fragment, html) {
                                     ensureEditorFocus();
-                                    if (html && html.length <= MAX_EXEC_INSERT_HTML_LEN) {
+                                    const hasBlocks = fragmentHasBlockContent(fragment);
+                                    if (!hasBlocks && html && html.length <= MAX_EXEC_INSERT_HTML_LEN) {
                                         const ok = document.execCommand('insertHTML', false, html);
                                         if (ok) {
                                             normalizeTodoTasks();
                                             return;
                                         }
                                     }
+
                                     const selection = window.getSelection();
                                     if (!selection || selection.rangeCount === 0) return;
                                     let range = selection.getRangeAt(0);
@@ -2157,13 +2547,437 @@ fun NoteEditorScreen(
                                     }
                                     range.deleteContents();
                                     range.collapse(true);
-                                    const lastChild = fragment.lastChild;
-                                    range.insertNode(fragment);
+
+                                    if (!hasBlocks) {
+                                        const lastInline = findLastMeaningfulChild(fragment);
+                                        range.insertNode(fragment);
+                                        normalizeTodoTasks();
+                                        if (lastInline && editor.contains(lastInline)) {
+                                            placeCaretAfterNode(lastInline);
+                                        }
+                                        return;
+                                    }
+
+                                    normalizeFragmentTopLevelBlocks(fragment);
+                                    let lastInserted = findLastMeaningfulChild(fragment);
+
+                                    let startEl = range.startContainer;
+                                    if (startEl && startEl.nodeType === Node.TEXT_NODE) startEl = startEl.parentElement;
+                                    const currentLi = startEl && startEl.closest ? startEl.closest('li') : null;
+                                    const currentList = currentLi && currentLi.parentElement && (currentLi.parentElement.tagName === 'UL' || currentLi.parentElement.tagName === 'OL')
+                                        ? currentLi.parentElement
+                                        : null;
+
+                                    if (currentLi && currentList && editor.contains(currentList)) {
+                                        const isLiEmpty = (currentLi.textContent || '').trim().length === 0 && !currentLi.querySelector('img, input');
+                                        const pastedTopElements = Array.from(fragment.childNodes).filter(function(n) {
+                                            return !(n.nodeType === Node.TEXT_NODE && !(n.nodeValue || '').trim());
+                                        });
+                                        const singleSameList = pastedTopElements.length === 1 &&
+                                            pastedTopElements[0].nodeType === Node.ELEMENT_NODE &&
+                                            pastedTopElements[0].tagName === currentList.tagName;
+
+                                        if (singleSameList) {
+                                            const pastedList = pastedTopElements[0];
+                                            const tailRange = document.createRange();
+                                            tailRange.setStart(range.startContainer, range.startOffset);
+                                            tailRange.setEnd(currentLi, currentLi.childNodes.length);
+                                            const tailFrag = tailRange.extractContents();
+                                            const hasTail = hasMeaningfulDomFragment(tailFrag);
+                                            const newLis = Array.from(pastedList.children).filter(function(ch) { return ch.tagName === 'LI'; });
+                                            if (newLis.length > 0) {
+                                                const moveFrag = document.createDocumentFragment();
+                                                newLis.forEach(function(li) { moveFrag.appendChild(li); });
+                                                lastInserted = newLis[newLis.length - 1];
+                                                if (isLiEmpty) {
+                                                    currentList.insertBefore(moveFrag, currentLi);
+                                                    currentList.removeChild(currentLi);
+                                                } else {
+                                                    currentList.insertBefore(moveFrag, currentLi.nextSibling);
+                                                }
+                                                if (hasTail) {
+                                                    lastInserted.appendChild(tailFrag);
+                                                }
+                                                normalizeTodoTasks();
+                                                placeCaretAtEndOfInserted(lastInserted);
+                                                return;
+                                            }
+                                        }
+
+                                        // Split current list cleanly to insert blocks / different list type at editor root.
+                                        const tailRange = document.createRange();
+                                        tailRange.setStart(range.startContainer, range.startOffset);
+                                        tailRange.setEnd(currentLi, currentLi.childNodes.length);
+                                        const tailFrag = tailRange.extractContents();
+                                        const hasTail = hasMeaningfulDomFragment(tailFrag);
+                                        const followingLis = [];
+                                        let sib = currentLi.nextSibling;
+                                        while (sib) {
+                                            const next = sib.nextSibling;
+                                            followingLis.push(sib);
+                                            sib = next;
+                                        }
+                                        const hasAfter = hasTail || followingLis.length > 0;
+                                        let afterList = null;
+                                        if (hasAfter) {
+                                            afterList = currentList.cloneNode(false);
+                                            afterList.removeAttribute('start');
+                                            if (hasTail) {
+                                                const tailLi = document.createElement('li');
+                                                tailLi.appendChild(tailFrag);
+                                                afterList.appendChild(tailLi);
+                                            }
+                                            followingLis.forEach(function(n) { afterList.appendChild(n); });
+                                        }
+                                        if (isLiEmpty) {
+                                            currentList.removeChild(currentLi);
+                                        }
+                                        let listAnchor = currentList;
+                                        while (listAnchor && listAnchor.parentNode && listAnchor.parentNode !== editor) {
+                                            listAnchor = listAnchor.parentNode;
+                                        }
+                                        const insertParent = listAnchor && listAnchor.parentNode ? listAnchor.parentNode : editor;
+                                        const refAfter = listAnchor ? listAnchor.nextSibling : null;
+                                        insertParent.insertBefore(fragment, refAfter);
+                                        if (afterList && afterList.childNodes.length > 0) {
+                                            insertParent.insertBefore(afterList, refAfter);
+                                        }
+                                        if (currentList.children.length === 0 && currentList.parentNode) {
+                                            currentList.parentNode.removeChild(currentList);
+                                        }
+                                        normalizeTodoTasks();
+                                        placeCaretAtEndOfInserted(lastInserted);
+                                        return;
+                                    }
+
+                                    if (range.startContainer === editor) {
+                                        const refNode = editor.childNodes[range.startOffset] || null;
+                                        editor.insertBefore(fragment, refNode);
+                                        normalizeTodoTasks();
+                                        placeCaretAtEndOfInserted(lastInserted);
+                                        return;
+                                    }
+
+                                    let topBlock = range.startContainer;
+                                    while (topBlock && topBlock !== editor && topBlock.parentNode !== editor) {
+                                        topBlock = topBlock.parentNode;
+                                    }
+
+                                    if (!topBlock || topBlock === editor) {
+                                        editor.appendChild(fragment);
+                                        normalizeTodoTasks();
+                                        placeCaretAtEndOfInserted(lastInserted);
+                                        return;
+                                    }
+
+                                    if (topBlock.nodeType === Node.TEXT_NODE) {
+                                        const offset = Math.max(0, Math.min(range.startOffset, topBlock.length));
+                                        const afterText = topBlock.splitText(offset);
+                                        const beforeVal = topBlock.nodeValue || '';
+                                        const afterVal = afterText.nodeValue || '';
+                                        editor.insertBefore(fragment, afterText);
+                                        if (!beforeVal.length) editor.removeChild(topBlock);
+                                        if (!afterVal.length) editor.removeChild(afterText);
+                                        normalizeTodoTasks();
+                                        placeCaretAtEndOfInserted(lastInserted);
+                                        return;
+                                    }
+
+                                    if (topBlock.nodeType === Node.ELEMENT_NODE && (topBlock.tagName === 'DIV' || topBlock.tagName === 'P')) {
+                                        const isBlockEmpty = (topBlock.textContent || '').trim().length === 0 && !topBlock.querySelector('img, input, hr, table');
+                                        if (isBlockEmpty) {
+                                            editor.insertBefore(fragment, topBlock);
+                                            editor.removeChild(topBlock);
+                                        } else if (isCaretAtEdge(topBlock, false)) {
+                                            editor.insertBefore(fragment, topBlock.nextSibling);
+                                        } else if (isCaretAtEdge(topBlock, true)) {
+                                            editor.insertBefore(fragment, topBlock);
+                                        } else {
+                                            const tailRange = document.createRange();
+                                            tailRange.setStart(range.startContainer, range.startOffset);
+                                            tailRange.setEnd(topBlock, topBlock.childNodes.length);
+                                            const tailFrag = tailRange.extractContents();
+                                            const refAfter = topBlock.nextSibling;
+                                            editor.insertBefore(fragment, refAfter);
+                                            if (hasMeaningfulDomFragment(tailFrag)) {
+                                                const tailWrapper = topBlock.cloneNode(false);
+                                                tailWrapper.appendChild(tailFrag);
+                                                editor.insertBefore(tailWrapper, refAfter);
+                                            }
+                                            if ((topBlock.textContent || '').trim().length === 0 && !topBlock.querySelector('img, input, hr, table')) {
+                                                editor.removeChild(topBlock);
+                                            }
+                                        }
+                                        normalizeTodoTasks();
+                                        placeCaretAtEndOfInserted(lastInserted);
+                                        return;
+                                    }
+
+                                    if (isCaretAtEdge(topBlock, true)) {
+                                        editor.insertBefore(fragment, topBlock);
+                                    } else {
+                                        editor.insertBefore(fragment, topBlock.nextSibling);
+                                    }
                                     normalizeTodoTasks();
-                                    if (lastChild && editor.contains(lastChild)) {
-                                        placeCaretAfterNode(lastChild);
+                                    placeCaretAtEndOfInserted(lastInserted);
+                                }
+
+                                const COPY_INLINE_WRAP_TAGS = {
+                                    B: 1, STRONG: 1, I: 1, EM: 1, U: 1, INS: 1,
+                                    S: 1, DEL: 1, STRIKE: 1, SUB: 1, SUP: 1,
+                                    CODE: 1, MARK: 1, FONT: 1, A: 1, SPAN: 1
+                                };
+                                const COPY_INLINE_STYLE_PROPS = [
+                                    'fontWeight', 'fontStyle', 'textDecoration', 'textDecorationLine',
+                                    'color', 'backgroundColor', 'fontSize'
+                                ];
+
+                                function extractInlineStyleSpan(el) {
+                                    if (!el || !el.style) return null;
+                                    let hasAny = false;
+                                    const span = document.createElement('span');
+                                    for (let i = 0; i < COPY_INLINE_STYLE_PROPS.length; i++) {
+                                        const prop = COPY_INLINE_STYLE_PROPS[i];
+                                        const val = el.style[prop];
+                                        if (val && String(val).trim()) {
+                                            span.style[prop] = val;
+                                            hasAny = true;
+                                        }
+                                    }
+                                    return hasAny ? span : null;
+                                }
+
+                                function buildCopiedSelectionPayload() {
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
+                                    const range = selection.getRangeAt(0);
+                                    if (!editor.contains(range.commonAncestorContainer)) return null;
+
+                                    syncAllTodoCheckboxAttributes();
+                                    const selectedText = selection.toString() || "";
+                                    const normalizedSelected = normalizeClipboardCompareText(selectedText);
+
+                                    const rawFrag = range.cloneContents();
+                                    const work = document.createElement('div');
+                                    work.appendChild(rawFrag);
+
+                                    // If Android triple-click extended selection to offset 0 of a trailing empty <li>, drop that ghost item.
+                                    if (range.endOffset === 0) {
+                                        const endEl = range.endContainer.nodeType === Node.ELEMENT_NODE
+                                            ? range.endContainer
+                                            : range.endContainer.parentElement;
+                                        if (endEl && endEl.tagName === 'LI' && work.lastElementChild && work.lastElementChild.tagName === 'LI') {
+                                            const lastLi = work.lastElementChild;
+                                            if (!(lastLi.textContent || '').trim() && !lastLi.querySelector('img, input')) {
+                                                work.removeChild(lastLi);
+                                            }
+                                        }
+                                    }
+
+                                    // Repair partially-cloned .todo-item shells missing their checkbox.
+                                    const startTodoEl = (range.startContainer.nodeType === Node.ELEMENT_NODE
+                                        ? range.startContainer
+                                        : range.startContainer.parentElement);
+                                    const sourceStartTodo = startTodoEl && startTodoEl.closest ? startTodoEl.closest('.todo-item') : null;
+                                    const sourceStartCb = sourceStartTodo ? getTodoCheckbox(sourceStartTodo) : null;
+                                    Array.from(work.querySelectorAll('.todo-item')).forEach(function(item) {
+                                        if (!item.querySelector('input[type="checkbox"]')) {
+                                            const cb = document.createElement('input');
+                                            cb.type = 'checkbox';
+                                            cb.className = 'todo-checkbox';
+                                            cb.setAttribute('contenteditable', 'false');
+                                            if (sourceStartCb && sourceStartCb.checked) {
+                                                cb.checked = true;
+                                                cb.setAttribute('checked', '');
+                                            }
+                                            item.insertBefore(cb, item.firstChild);
+                                        }
+                                    });
+
+                                    let wrapped = document.createDocumentFragment();
+                                    while (work.firstChild) wrapped.appendChild(work.firstChild);
+
+                                    function wrapIn(el) {
+                                        el.appendChild(wrapped);
+                                        const f = document.createDocumentFragment();
+                                        f.appendChild(el);
+                                        wrapped = f;
+                                    }
+
+                                    let cur = range.commonAncestorContainer;
+                                    if (cur.nodeType !== Node.ELEMENT_NODE) cur = cur.parentElement;
+
+                                    while (cur && cur !== editor && editor.contains(cur)) {
+                                        const tag = (cur.tagName || '').toUpperCase();
+                                        if (cur.classList && cur.classList.contains('todo-text')) {
+                                            const spanClone = extractInlineStyleSpan(cur);
+                                            if (spanClone) wrapIn(spanClone);
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (cur.classList && cur.classList.contains('todo-item')) {
+                                            const label = getTodoLabel(cur);
+                                            const fullTodoText = normalizeClipboardCompareText(label ? label.textContent : cur.textContent);
+                                            if (normalizedSelected && normalizedSelected === fullTodoText) {
+                                                const srcCb = getTodoCheckbox(cur);
+                                                const todo = createTodoTask('');
+                                                todo.checkbox.checked = !!(srcCb && srcCb.checked);
+                                                if (todo.checkbox.checked) {
+                                                    todo.checkbox.setAttribute('checked', '');
+                                                    todo.label.style.textDecoration = 'line-through';
+                                                }
+                                                todo.label.appendChild(wrapped);
+                                                const f = document.createDocumentFragment();
+                                                f.appendChild(todo.task);
+                                                wrapped = f;
+                                            }
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (COPY_INLINE_WRAP_TAGS[tag]) {
+                                            if (tag === 'SPAN') {
+                                                const styleAttr = cur.getAttribute('style');
+                                                if (styleAttr && styleAttr.trim()) {
+                                                    wrapIn(cur.cloneNode(false));
+                                                }
+                                            } else {
+                                                wrapIn(cur.cloneNode(false));
+                                            }
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (tag === 'LI') {
+                                            const fullLiText = normalizeClipboardCompareText(cur.textContent);
+                                            if (normalizedSelected && normalizedSelected === fullLiText) {
+                                                wrapIn(cur.cloneNode(false));
+                                                const parentList = cur.parentElement;
+                                                if (parentList && (parentList.tagName === 'UL' || parentList.tagName === 'OL')) {
+                                                    wrapIn(parentList.cloneNode(false));
+                                                    cur = parentList.parentElement;
+                                                    continue;
+                                                }
+                                            } else {
+                                                const inlineSpan = extractInlineStyleSpan(cur);
+                                                if (inlineSpan) wrapIn(inlineSpan);
+                                            }
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (tag === 'UL' || tag === 'OL') {
+                                            wrapIn(cur.cloneNode(false));
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (PASTE_HEADING_TAGS[tag] || tag === 'BLOCKQUOTE' || tag === 'PRE') {
+                                            const fullBlockText = normalizeClipboardCompareText(cur.textContent);
+                                            if (normalizedSelected && normalizedSelected === fullBlockText) {
+                                                wrapIn(cur.cloneNode(false));
+                                            } else {
+                                                const inlineSpan = extractInlineStyleSpan(cur);
+                                                if (inlineSpan) wrapIn(inlineSpan);
+                                            }
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        if (tag === 'DIV' || tag === 'P') {
+                                            const hasAlignOrDir = !!(cur.getAttribute('dir') || (cur.style && cur.style.textAlign));
+                                            const fullDivText = normalizeClipboardCompareText(cur.textContent);
+                                            if (hasAlignOrDir && normalizedSelected && normalizedSelected === fullDivText) {
+                                                wrapIn(cur.cloneNode(false));
+                                            } else {
+                                                const inlineSpan = extractInlineStyleSpan(cur);
+                                                if (inlineSpan) wrapIn(inlineSpan);
+                                            }
+                                            cur = cur.parentElement;
+                                            continue;
+                                        }
+                                        cur = cur.parentElement;
+                                    }
+
+                                    const temp = document.createElement('div');
+                                    temp.appendChild(wrapped);
+                                    const html = temp.innerHTML;
+                                    const plain = extractPlainText(temp) || normalizeLineEndings(selectedText);
+                                    if (!html && !plain) return null;
+                                    return { html: html, plain: plain };
+                                }
+
+                                let lastRichPasteAt = 0;
+                                let pendingPostInputRichReplace = null;
+
+                                function resolveRichHtmlForPaste(plainText, eventHtml, isClipboardFresh, requireSystemMatch) {
+                                    if (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getInternalRichClipboardHtml === 'function') {
+                                        const internalHtml = AndroidBridge.getInternalRichClipboardHtml(plainText || "", !!requireSystemMatch) || "";
+                                        if (internalHtml) return internalHtml;
+                                    }
+                                    if (isClipboardFresh && eventHtml) {
+                                        return eventHtml;
+                                    }
+                                    if (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getClipboardHtml === 'function') {
+                                        const nativeHtml = AndroidBridge.getClipboardHtml() || "";
+                                        if (nativeHtml) {
+                                            if (!requireSystemMatch) return nativeHtml;
+                                            const nativePlain = (typeof AndroidBridge.getClipboardPlainText === 'function')
+                                                ? (AndroidBridge.getClipboardPlainText() || "")
+                                                : "";
+                                            if (normalizeClipboardCompareText(nativePlain) === normalizeClipboardCompareText(plainText)) {
+                                                return nativeHtml;
+                                            }
+                                        }
+                                    }
+                                    return "";
+                                }
+
+                                function applyRichHtmlPaste(richHtml) {
+                                    if (!richHtml || richHtml.length > MAX_RICH_PASTE_HTML_LEN) return false;
+                                    const sanitized = sanitizePastedHtml(richHtml, !!getCurrentTodoLabel());
+                                    if (!sanitized || !sanitized.hasMeaningfulContent) return false;
+                                    insertSanitizedRichPaste(sanitized.fragment, sanitized.html);
+                                    lastRichPasteAt = Date.now();
+                                    pendingFontSize = null;
+                                    saveCurrentSelection();
+                                    scheduleStatsUpdate(true);
+                                    scheduleEditorSync(250);
+                                    scheduleFormattingSync(100);
+                                    return true;
+                                }
+
+                                function writeCopiedPayloadToClipboards(event, payload) {
+                                    if (!payload) return;
+                                    if (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.storeInternalRichClipboard === 'function') {
+                                        AndroidBridge.storeInternalRichClipboard(payload.html || "", payload.plain || "");
+                                    }
+                                    if (event && event.clipboardData) {
+                                        event.clipboardData.setData('text/html', payload.html || "");
+                                        event.clipboardData.setData('text/plain', payload.plain || "");
+                                        event.preventDefault();
+                                    } else if (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.writeSystemClipboardFallback === 'function') {
+                                        AndroidBridge.writeSystemClipboardFallback(payload.html || "", payload.plain || "");
                                     }
                                 }
+
+                                editor.addEventListener("copy", function(event) {
+                                    const payload = buildCopiedSelectionPayload();
+                                    if (!payload) return;
+                                    writeCopiedPayloadToClipboards(event, payload);
+                                });
+
+                                editor.addEventListener("cut", function(event) {
+                                    const selection = window.getSelection();
+                                    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+                                    const activeRange = selection.getRangeAt(0);
+                                    if (!editor.contains(activeRange.commonAncestorContainer)) return;
+                                    const payload = buildCopiedSelectionPayload();
+                                    if (!payload) return;
+                                    writeCopiedPayloadToClipboards(event, payload);
+                                    if (!document.execCommand('delete', false, null)) {
+                                        activeRange.deleteContents();
+                                    }
+                                    normalizeTodoTasks();
+                                    saveCurrentSelection();
+                                    notifyEditorChanged();
+                                    syncFormattingState();
+                                });
 
                                 editor.addEventListener("paste", function(event) {
                                     const nativeText = (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getClipboardPlainText === 'function')
@@ -2177,12 +2991,12 @@ fun NoteEditorScreen(
                                     const isClipboardFresh = !normalizedNative || !normalizedEvent || normalizedNative === normalizedEvent;
                                     const authoritativePlain = normalizedNative || normalizedEvent;
 
-                                    const nativeHtml = ((!isClipboardFresh || !eventHtml) &&
-                                        typeof AndroidBridge !== 'undefined' &&
-                                        typeof AndroidBridge.getClipboardHtml === 'function')
-                                        ? (AndroidBridge.getClipboardHtml() || "")
-                                        : "";
-                                    const authoritativeHtml = isClipboardFresh ? (eventHtml || nativeHtml) : nativeHtml;
+                                    const authoritativeHtml = resolveRichHtmlForPaste(
+                                        authoritativePlain,
+                                        eventHtml,
+                                        isClipboardFresh,
+                                        false
+                                    );
 
                                     if (!authoritativePlain && !authoritativeHtml) {
                                         return;
@@ -2194,22 +3008,18 @@ fun NoteEditorScreen(
                                     if (authoritativeHtml &&
                                         authoritativeHtml.length <= MAX_RICH_PASTE_HTML_LEN &&
                                         authoritativePlain.length <= MAX_RICH_PASTE_PLAIN_LEN) {
-                                        const sanitized = sanitizePastedHtml(authoritativeHtml, !!getCurrentTodoLabel());
-                                        if (sanitized && sanitized.hasMeaningfulContent) {
-                                            insertSanitizedRichPaste(sanitized.fragment, sanitized.html);
-                                            insertedRich = true;
-                                        }
+                                        insertedRich = applyRichHtmlPaste(authoritativeHtml);
                                     }
 
                                     if (!insertedRich && authoritativePlain) {
                                         insertPlainTextAtSelection(authoritativePlain);
+                                        lastRichPasteAt = Date.now();
+                                        pendingFontSize = null;
+                                        saveCurrentSelection();
+                                        scheduleStatsUpdate(true);
+                                        scheduleEditorSync(250);
+                                        scheduleFormattingSync(100);
                                     }
-
-                                    pendingFontSize = null;
-                                    saveCurrentSelection();
-                                    scheduleStatsUpdate(true);
-                                    scheduleEditorSync(250);
-                                    scheduleFormattingSync(100);
                                 });
 
                                 function setTextDirection(direction) {
@@ -2438,6 +3248,32 @@ fun NoteEditorScreen(
                                 syncFormattingState();
 
                                 editor.addEventListener("input", function() {
+                                    if (pendingPostInputRichReplace) {
+                                        const pending = pendingPostInputRichReplace;
+                                        pendingPostInputRichReplace = null;
+                                        if (Date.now() - pending.at <= 150 && pending.plain && pending.html) {
+                                            const selection = window.getSelection();
+                                            if (selection && selection.rangeCount > 0 && selection.isCollapsed) {
+                                                const curRange = selection.getRangeAt(0);
+                                                const node = curRange.startContainer;
+                                                const endOffset = curRange.startOffset;
+                                                const len = pending.plain.length;
+                                                if (node && node.nodeType === Node.TEXT_NODE && endOffset >= len) {
+                                                    const val = node.nodeValue || "";
+                                                    if (val.slice(endOffset - len, endOffset) === pending.plain) {
+                                                        const replaceRange = document.createRange();
+                                                        replaceRange.setStart(node, endOffset - len);
+                                                        replaceRange.setEnd(node, endOffset);
+                                                        selection.removeAllRanges();
+                                                        selection.addRange(replaceRange);
+                                                        if (applyRichHtmlPaste(pending.html)) {
+                                                            return;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     pendingFontSize = null;
                                     saveCurrentSelection();
                                     notifyEditorChanged(true);
@@ -2502,8 +3338,45 @@ fun NoteEditorScreen(
                                 editor.addEventListener("beforeinput", function(event) {
                                     if (event.inputType === "insertParagraph" || event.inputType === "insertLineBreak") {
                                         handleTodoEnter(event);
-                                    } else if (event.inputType === "deleteContentBackward") {
+                                        return;
+                                    }
+                                    if (event.inputType === "deleteContentBackward") {
                                         handleTodoBackspace(event);
+                                        return;
+                                    }
+                                    if (Date.now() - lastRichPasteAt >= 150) {
+                                        const isPasteType = event.inputType === "insertFromPaste";
+                                        const isTextType = (event.inputType === "insertText" || event.inputType === "insertReplacementText") && !event.isComposing;
+                                        if (isPasteType || isTextType) {
+                                            const inputData = typeof event.data === "string"
+                                                ? event.data
+                                                : (event.dataTransfer ? (event.dataTransfer.getData("text/plain") || "") : "");
+                                            const dtHtml = event.dataTransfer ? (event.dataTransfer.getData("text/html") || "") : "";
+                                            const normalizedInput = normalizeClipboardCompareText(inputData);
+                                            if (normalizedInput.length > 0 && (isPasteType || normalizedInput.length >= 2)) {
+                                                const matchedHtml = resolveRichHtmlForPaste(inputData, dtHtml, true, !isPasteType);
+                                                if (matchedHtml) {
+                                                    if (event.cancelable) {
+                                                        event.preventDefault();
+                                                        if (!applyRichHtmlPaste(matchedHtml)) {
+                                                            insertPlainTextAtSelection(inputData);
+                                                            lastRichPasteAt = Date.now();
+                                                            pendingFontSize = null;
+                                                            saveCurrentSelection();
+                                                            scheduleStatsUpdate(true);
+                                                            scheduleEditorSync(250);
+                                                            scheduleFormattingSync(100);
+                                                        }
+                                                    } else if (inputData.indexOf("\n") === -1 && inputData.indexOf("\r") === -1) {
+                                                        pendingPostInputRichReplace = {
+                                                            html: matchedHtml,
+                                                            plain: inputData,
+                                                            at: Date.now()
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                 });
 
