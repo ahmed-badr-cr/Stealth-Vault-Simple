@@ -20,6 +20,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
 import java.io.FilterOutputStream
@@ -51,6 +54,32 @@ internal data class VaultTransferJournal(
     val isDecoy: Boolean = false
 )
 
+data class VaultTransferProgress(
+    val transferId: String,
+    val vaultMode: VaultMode,
+    val operation: String,
+    val total: Int,
+    val processed: Int = 0,
+    val completed: Int = 0,
+    val failed: Int = 0
+) {
+    val fraction: Float
+        get() = if (total <= 0) 0f else processed.coerceIn(0, total).toFloat() / total.toFloat()
+
+    val percent: Int
+        get() = if (total <= 0) 0 else (processed.coerceIn(0, total) * 100) / total
+
+    val currentItemNumber: Int
+        get() = when {
+            total <= 0 -> 0
+            processed >= total -> total
+            else -> processed + 1
+        }
+}
+
+internal fun VaultTransferProgress?.visibleForMode(mode: VaultMode): VaultTransferProgress? =
+    this?.takeIf { it.vaultMode == mode }
+
 private class TransferCountingOutputStream(output: OutputStream) : FilterOutputStream(output) {
     var bytesWritten: Long = 0L
     override fun write(value: Int) {
@@ -65,6 +94,24 @@ private class TransferCountingOutputStream(output: OutputStream) : FilterOutputS
 
 object VaultTransferManager {
     private val gson = Gson()
+    private val progressLock = Any()
+    private val _progressFlow = MutableStateFlow<VaultTransferProgress?>(null)
+    val progressFlow: StateFlow<VaultTransferProgress?> = _progressFlow.asStateFlow()
+
+    internal fun updateProgress(progress: VaultTransferProgress) {
+        synchronized(progressLock) {
+            _progressFlow.value = progress
+        }
+    }
+
+    internal fun clearProgress(transferId: String) {
+        synchronized(progressLock) {
+            if (_progressFlow.value?.transferId == transferId) {
+                _progressFlow.value = null
+            }
+        }
+    }
+
     private const val JOURNAL_PREFIX = "vault_transfer_"
     private const val DECOY_JOURNAL_PREFIX = "decoy_vault_transfer_"
     private fun journalPrefix(mode: VaultMode): String = if (mode == VaultMode.DECOY) DECOY_JOURNAL_PREFIX else JOURNAL_PREFIX
@@ -128,11 +175,20 @@ object VaultTransferManager {
         val journalFile = journalFile(context, scopedJournal.id, scope.mode)
         return try {
             writeJournal(journalFile, scopedJournal, scope.key)
+            updateProgress(
+                VaultTransferProgress(
+                    transferId = scopedJournal.id,
+                    vaultMode = scope.mode,
+                    operation = scopedJournal.operation,
+                    total = scopedJournal.entries.size
+                )
+            )
             val intent = Intent(context, VaultTransferService::class.java)
                 .putExtra(VaultTransferService.EXTRA_TRANSFER_ID, journal.id)
             ContextCompat.startForegroundService(context, intent)
             true
         } catch (_: Exception) {
+            clearProgress(journal.id)
             journalFile.delete()
             SecurityCrypto.finishTransferKey(journal.id)
             false
@@ -332,6 +388,8 @@ class VaultTransferService : Service() {
     companion object {
     const val EXTRA_TRANSFER_ID = "vault_transfer_id"
     const val EXTRA_VAULT_MODE = "vault_mode"
+    const val EXTRA_COMPLETED_COUNT = "completed_count"
+    const val EXTRA_TOTAL_COUNT = "total_count"
     const val ACTION_FINISHED = "com.stealth.vaultnotes.VAULT_TRANSFER_FINISHED"
     private const val CHANNEL_ID = "vault_background_transfer"
     private const val NOTIFICATION_ID = 7314
@@ -344,6 +402,8 @@ class VaultTransferService : Service() {
     @Volatile private var latestStartId: Int = 0
     private val wakeLockLock = Any()
     @Volatile private var originalsRemaining: Int = 0
+    @Volatile private var lastCompletedCount: Int = 0
+    @Volatile private var lastTotalCount: Int = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -386,6 +446,7 @@ class VaultTransferService : Service() {
         }
         val scope = SecurityCrypto.transferScope(transferId)
         if (scope == null) {
+            VaultTransferManager.clearProgress(transferId)
             SecurityCrypto.finishTransferKey(transferId)
             sendTransferFinished(false, "TRANSFER", mode = null)
             startAndStopForegroundEarly(startId)
@@ -399,6 +460,7 @@ class VaultTransferService : Service() {
         } catch (_: Exception) {
             if (activeTransferId.compareAndSet(transferId, null)) {
                 activeTransferMode = null
+                VaultTransferManager.clearProgress(transferId)
                 SecurityCrypto.finishTransferKey(transferId)
                 releaseTransferWakeLock()
                 sendTransferFinished(false, "TRANSFER", mode = scope.mode)
@@ -420,6 +482,7 @@ class VaultTransferService : Service() {
         } catch (_: Exception) {
             if (activeTransferId.compareAndSet(transferId, null)) {
                 activeTransferMode = null
+                VaultTransferManager.clearProgress(transferId)
                 SecurityCrypto.finishTransferKey(transferId)
                 releaseTransferWakeLock()
                 sendTransferFinished(false, "TRANSFER", mode = scope.mode)
@@ -437,6 +500,8 @@ class VaultTransferService : Service() {
                 val journal = VaultTransferManager.readJournal(file, scope.key)
                 operation = journal.operation
                 originalsRemaining = 0
+                lastCompletedCount = 0
+                lastTotalCount = journal.entries.size
                 success = when (journal.operation) {
                     "IMPORT" -> runImport(journal, file, scope)
                     "EXPORT" -> runExport(journal, file, scope)
@@ -449,9 +514,17 @@ class VaultTransferService : Service() {
             } finally {
                 if (activeTransferId.compareAndSet(transferId, null)) {
                     activeTransferMode = null
+                    VaultTransferManager.clearProgress(transferId)
                     SecurityCrypto.finishTransferKey(transferId)
                     releaseTransferWakeLock()
-                    sendTransferFinished(success, operation, if (operation == "IMPORT") originalsRemaining else null, scope.mode)
+                    sendTransferFinished(
+                        success,
+                        operation,
+                        if (operation == "IMPORT") originalsRemaining else null,
+                        scope.mode,
+                        completedCount = lastCompletedCount,
+                        totalCount = lastTotalCount
+                    )
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 }
                 stopSelf(latestStartId)
@@ -473,21 +546,31 @@ class VaultTransferService : Service() {
         val type = VaultMediaType.valueOf(journal.mediaType ?: return false)
         var completed = 0
         originalsRemaining = 0
-        journal.entries.forEach entryLoop@ { entry ->
+        lastCompletedCount = 0
+        lastTotalCount = journal.entries.size
+        VaultTransferManager.updateProgress(
+            VaultTransferProgress(
+                transferId = journal.id,
+                vaultMode = scope.mode,
+                operation = journal.operation,
+                total = journal.entries.size
+            )
+        )
+        journal.entries.forEachIndexed entryLoop@ { index, entry ->
             val uri = entry.sourceUri?.let(Uri::parse) ?: run {
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@entryLoop
             }
             val prefix = entry.blobPrefix ?: run {
                 VaultTransferManager.releaseImportUriPermission(this, uri)
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@entryLoop
             }
             val item = SecurityCrypto.importAndMoveFileViaSAF(
                 this, uri, type, journal.subFolder ?: "General", prefix, scope.mode
             ) ?: run {
                 VaultTransferManager.releaseImportUriPermission(this, uri)
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@entryLoop
             }
 
@@ -499,7 +582,7 @@ class VaultTransferService : Service() {
             if (!saved) {
                 StorageRepository.resolveSafeBlobFile(this, item.encryptedFileName, scope.mode)?.delete()
                 VaultTransferManager.releaseImportUriPermission(this, uri)
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@entryLoop
             }
 
@@ -513,7 +596,7 @@ class VaultTransferService : Service() {
             VaultTransferManager.writeJournal(journalFile, journal, key)
             VaultTransferManager.releaseImportUriPermission(this, uri)
             completed++
-            updateProgressNotification(completed, journal.entries.size)
+            reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
         }
         return completed == journal.entries.size
     }
@@ -529,9 +612,19 @@ class VaultTransferService : Service() {
         var latestIndex = StorageRepository.loadVaultFilesForTransfer(this, key, scope.mode)
             ?: throw IllegalStateException("Vault index is unreadable")
         var completed = 0
-        journal.entries.forEachIndexed { _, entry ->
+        lastCompletedCount = 0
+        lastTotalCount = journal.entries.size
+        VaultTransferManager.updateProgress(
+            VaultTransferProgress(
+                transferId = journal.id,
+                vaultMode = scope.mode,
+                operation = journal.operation,
+                total = journal.entries.size
+            )
+        )
+        journal.entries.forEachIndexed { index, entry ->
             val item = journal.selectedItems.firstOrNull { it.id == entry.itemId } ?: run {
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@forEachIndexed
             }
             if (latestIndex.none { it.id == item.id }) {
@@ -544,16 +637,16 @@ class VaultTransferService : Service() {
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                     completed++
                 }
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@forEachIndexed
             }
 
             val temporaryName = entry.temporaryName ?: run {
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@forEachIndexed
             }
             val created = destination.createFile(item.mimeType, temporaryName) ?: run {
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
                 return@forEachIndexed
             }
             entry.targetUri = created.uri.toString()
@@ -634,7 +727,7 @@ class VaultTransferService : Service() {
                     }
                     latestIndex = latestIndex.filterNot { it.id == item.id }.toMutableList()
                 }
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
             } catch (e: Exception) {
                 CrashReportManager.recordEvent(this, "Vault transfer export item failed", e)
                 if (entry.state == "COPYING") {
@@ -644,7 +737,7 @@ class VaultTransferService : Service() {
                     entry.state = "FAILED"
                     VaultTransferManager.writeJournal(journalFile, journal, key)
                 }
-                updateProgressNotification(completed, journal.entries.size)
+                reportTransferProgress(journal.id, scope.mode, journal.operation, index + 1, completed, journal.entries.size)
             }
         }
         return completed == journal.entries.size
@@ -670,6 +763,31 @@ class VaultTransferService : Service() {
     }
 
 
+    private fun reportTransferProgress(
+        transferId: String,
+        mode: VaultMode,
+        operation: String,
+        processed: Int,
+        completed: Int,
+        total: Int
+    ) {
+        lastCompletedCount = completed
+        lastTotalCount = total
+        val failed = (processed - completed).coerceAtLeast(0)
+        VaultTransferManager.updateProgress(
+            VaultTransferProgress(
+                transferId = transferId,
+                vaultMode = mode,
+                operation = operation,
+                total = total,
+                processed = processed,
+                completed = completed,
+                failed = failed
+            )
+        )
+        updateProgressNotification(completed, total)
+    }
+
     private fun updateProgressNotification(completed: Int, total: Int) {
         val notification = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.stat_sys_upload)
@@ -689,7 +807,9 @@ class VaultTransferService : Service() {
         success: Boolean,
         operation: String,
         remaining: Int? = null,
-        mode: VaultMode? = activeTransferMode
+        mode: VaultMode? = activeTransferMode,
+        completedCount: Int? = null,
+        totalCount: Int? = null
     ) {
         val intent = Intent(ACTION_FINISHED)
             .setPackage(packageName)
@@ -697,6 +817,8 @@ class VaultTransferService : Service() {
             .putExtra("operation", operation)
         if (mode != null) intent.putExtra(EXTRA_VAULT_MODE, mode.name)
         if (remaining != null) intent.putExtra("originalsRemaining", remaining)
+        if (completedCount != null) intent.putExtra(EXTRA_COMPLETED_COUNT, completedCount)
+        if (totalCount != null && totalCount > 0) intent.putExtra(EXTRA_TOTAL_COUNT, totalCount)
         sendBroadcast(intent)
     }
 
@@ -715,6 +837,7 @@ class VaultTransferService : Service() {
         activeTransferId.getAndSet(null)?.let { transferId ->
             val mode = activeTransferMode
             activeTransferMode = null
+            VaultTransferManager.clearProgress(transferId)
             SecurityCrypto.finishTransferKey(transferId)
             releaseTransferWakeLock()
             sendTransferFinished(false, "TRANSFER", mode = mode)
