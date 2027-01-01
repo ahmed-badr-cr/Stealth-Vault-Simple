@@ -1,9 +1,8 @@
 package com.stealth.vaultnotes
 
 import android.content.Context
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Locale
+import androidx.compose.runtime.Immutable
+import java.time.Instant
 import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
@@ -33,10 +32,12 @@ private val arabicMonthNames = arrayOf(
     "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"
 )
 
-private fun sameCalendarDay(first: Calendar, second: Calendar): Boolean =
-    first.get(Calendar.ERA) == second.get(Calendar.ERA) &&
-        first.get(Calendar.YEAR) == second.get(Calendar.YEAR) &&
-        first.get(Calendar.DAY_OF_YEAR) == second.get(Calendar.DAY_OF_YEAR)
+private val englishShortMonths = arrayOf(
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+)
+
+private fun pad2(value: Int): String = value.toString().padStart(2, '0')
 
 fun formatRelativeNoteTimestamp(
     timestampMs: Long,
@@ -51,43 +52,52 @@ fun formatRelativeNoteTimestamp(
         return if (isArabic) "منذ ${minutes} د" else "${minutes}m ago"
     }
 
-    val nowCalendar = Calendar.getInstance(timeZone, Locale.ENGLISH).apply { timeInMillis = nowMs }
-    val timestampCalendar = Calendar.getInstance(timeZone, Locale.ENGLISH).apply {
-        timeInMillis = timestampMs
-    }
-    if (sameCalendarDay(timestampCalendar, nowCalendar)) {
-        val time = if (isArabic) {
-            val formatter = SimpleDateFormat("h:mm", Locale.ENGLISH).apply { this.timeZone = timeZone }
-            val suffix = if (timestampCalendar.get(Calendar.AM_PM) == Calendar.AM) "ص" else "م"
-            "${formatter.format(timestampMs)} $suffix"
+    val zoneId = timeZone.toZoneId()
+    val tsZdt = Instant.ofEpochMilli(timestampMs).atZone(zoneId)
+    val nowZdt = Instant.ofEpochMilli(nowMs).atZone(zoneId)
+    val tsDate = tsZdt.toLocalDate()
+    val nowDate = nowZdt.toLocalDate()
+
+    if (tsDate == nowDate) {
+        val hour12 = ((tsZdt.hour + 11) % 12) + 1
+        val minStr = if (tsZdt.minute < 10) "0${tsZdt.minute}" else "${tsZdt.minute}"
+        val isAm = tsZdt.hour < 12
+        return if (isArabic) {
+            "اليوم، $hour12:$minStr ${if (isAm) "ص" else "م"}"
         } else {
-            SimpleDateFormat("h:mm a", Locale.ENGLISH).apply { this.timeZone = timeZone }
-                .format(timestampMs)
+            "Today, $hour12:$minStr ${if (isAm) "AM" else "PM"}"
         }
-        return if (isArabic) "اليوم، $time" else "Today, $time"
     }
 
-    val yesterdayCalendar = (nowCalendar.clone() as Calendar).apply {
-        add(Calendar.DAY_OF_YEAR, -1)
-    }
-    if (sameCalendarDay(timestampCalendar, yesterdayCalendar)) {
+    if (tsDate == nowDate.minusDays(1)) {
         return if (isArabic) "أمس" else "Yesterday"
     }
 
-    if (timestampCalendar.get(Calendar.ERA) == nowCalendar.get(Calendar.ERA) &&
-        timestampCalendar.get(Calendar.YEAR) == nowCalendar.get(Calendar.YEAR)
-    ) {
-        val day = timestampCalendar.get(Calendar.DAY_OF_MONTH)
-        val month = timestampCalendar.get(Calendar.MONTH)
-        return if (isArabic) "$day ${arabicMonthNames[month]}" else {
-            SimpleDateFormat("MMM d", Locale.ENGLISH).apply { this.timeZone = timeZone }
-                .format(timestampMs)
+    if (tsDate.year == nowDate.year) {
+        return if (isArabic) {
+            "${tsDate.dayOfMonth} ${arabicMonthNames[tsDate.monthValue - 1]}"
+        } else {
+            "${englishShortMonths[tsDate.monthValue - 1]} ${tsDate.dayOfMonth}"
         }
     }
 
-    return SimpleDateFormat("yyyy/MM/dd", Locale.ENGLISH).apply { this.timeZone = timeZone }
-        .format(timestampMs)
+    return "${tsDate.year}/${pad2(tsDate.monthValue)}/${pad2(tsDate.dayOfMonth)}"
 }
+
+@Immutable
+data class PublicNoteCardModel(
+    val id: String,
+    val title: String,
+    val isTitleBlank: Boolean,
+    val preview: String,
+    val formattedTimestamp: String,
+    val isPinned: Boolean,
+    val inTrash: Boolean,
+    val isRtl: Boolean,
+    val hasDrawing: Boolean,
+    val daysLeft: Long,
+    val isTrashUrgent: Boolean
+)
 
 object PublicNotesPrefs {
     private const val PREFS_NAME = "public_notes_ui_preferences"
