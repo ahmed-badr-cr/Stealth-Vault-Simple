@@ -161,7 +161,7 @@ class VaultDialogHelpersTest {
             computeStorageSegmentWeights(listOf(1L, 99L))
         )
         assertEquals(
-            listOf(0.03f, 0.03f, 0.98f),
+            listOf(0.03f, 0.03f, 0.94f),
             computeStorageSegmentWeights(listOf(1L, 1L, 98L))
         )
     }
