@@ -1386,8 +1386,20 @@ fun SecretVaultScreen(
             containerColor = AmoledPalette.Canvas,
             snackbarHost = {
                 SnackbarHost(snackbarHostState, modifier = Modifier.navigationBarsPadding().imePadding()) { data ->
-                    Snackbar(data, containerColor = AmoledPalette.CardElevated, contentColor = AmoledPalette.TextPrimary,
-                        actionColor = AmoledPalette.Accent, shape = RoundedCornerShape(16.dp), border = BorderStroke(1.dp, AmoledPalette.Border))
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = AmoledPalette.CardElevated,
+                        border = BorderStroke(1.dp, AmoledPalette.Border)
+                    ) {
+                        Snackbar(
+                            data,
+                            modifier = Modifier.padding(1.dp),
+                            containerColor = Color.Transparent,
+                            contentColor = AmoledPalette.TextPrimary,
+                            actionColor = AmoledPalette.Accent,
+                            shape = RoundedCornerShape(15.dp)
+                        )
+                    }
                 }
             },
             topBar = {
