@@ -1529,9 +1529,9 @@ fun SecretVaultScreen(
                                 isMutatingOrBlocked = isLoadingVault || hasVaultReadError || isFolderMutating,
                                 folderDisplayName = { displayFolderName(context, it) },
                                 folderLeadingIcon = { folder, isSelected ->
-                                    val coverItem = if (currentTab == 0) {
-                                        vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder && it.isAlbumCover }
-                                            ?: vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder }
+                                    val coverItem = if (currentTab == 0 || currentTab == 1) {
+                                        vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == currentMediaType && it.subFolder == folder && it.isAlbumCover }
+                                            ?: vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == currentMediaType && it.subFolder == folder }
                                     } else null
                                     if (coverItem != null) VaultFolderCoverIcon(item = coverItem, isSelected = isSelected)
                                     else Icon(Icons.Default.Folder, null, tint = if (isSelected) AmoledPalette.Accent else AmoledPalette.TextSecondary)
@@ -2471,7 +2471,13 @@ private fun VaultFolderCoverIcon(item: VaultFileItem, isSelected: Boolean = fals
     val context = LocalContext.current
     val borderColor = if (isSelected) AmoledPalette.Accent else AmoledPalette.Border
     val bitmap by produceState<Bitmap?>(initialValue = null, key1 = item.id) {
-        value = withContext(Dispatchers.IO) { decodeVaultSampledBitmap(context, item, 96) }
+        value = withContext(Dispatchers.IO) {
+            if (item.mediaType == VaultMediaType.VIDEO) {
+                decodeVaultVideoThumbnail(context, item, 96).first
+            } else {
+                decodeVaultSampledBitmap(context, item, 96)
+            }
+        }
     }
     if (bitmap != null) {
         Image(
