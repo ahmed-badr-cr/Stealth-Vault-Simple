@@ -2476,8 +2476,9 @@ private fun daysRemainingInTrash(trashedAt: Long?): Long {
 }
 
 @Composable
-private fun VaultFolderCoverIcon(item: VaultFileItem) {
+private fun VaultFolderCoverIcon(item: VaultFileItem, isSelected: Boolean = false) {
     val context = LocalContext.current
+    val borderColor = if (isSelected) AmoledPalette.Accent else AmoledPalette.Border
     val bitmap by produceState<Bitmap?>(initialValue = null, key1 = item.id) {
         value = withContext(Dispatchers.IO) { decodeVaultSampledBitmap(context, item, 96) }
     }
@@ -2486,10 +2487,18 @@ private fun VaultFolderCoverIcon(item: VaultFileItem) {
             bitmap = bitmap!!.asImageBitmap(),
             contentDescription = null,
             contentScale = ContentScale.Crop,
-            modifier = Modifier.size(22.dp).clip(CircleShape)
+            modifier = Modifier.size(22.dp).clip(CircleShape).border(1.dp, borderColor, CircleShape)
         )
     } else {
-        Icon(Icons.Default.Album, null, tint = AmoledPalette.PinAmber, modifier = Modifier.size(18.dp))
+        Box(
+            Modifier.size(22.dp).clip(CircleShape).background(AmoledPalette.CardElevated)
+                .border(1.dp, borderColor, CircleShape),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Default.Album, null,
+                tint = if (isSelected) AmoledPalette.Accent else AmoledPalette.PinAmber,
+                modifier = Modifier.size(14.dp))
+        }
     }
 }
 
@@ -2535,9 +2544,9 @@ private fun VaultVideoThumbnail(
                 contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
         }
         Box(
-            modifier = Modifier.align(Alignment.Center).size(38.dp).clip(CircleShape)
-                .background(AmoledPalette.Canvas.copy(alpha = 0.72f))
-                .border(1.dp, AmoledPalette.Border, CircleShape),
+            modifier = Modifier.align(Alignment.Center).size(40.dp).clip(CircleShape)
+                .background(AmoledPalette.Canvas.copy(alpha = 0.62f))
+                .border(1.dp, Color.White.copy(alpha = 0.28f), CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(Icons.Default.PlayArrow,
@@ -2546,18 +2555,13 @@ private fun VaultVideoThumbnail(
                 modifier = Modifier.size(22.dp))
         }
         if (!hideDurationBadge && duration != null && duration > 0L) {
-            val totalSeconds = duration / 1000L
-            val hours = totalSeconds / 3600L
-            val minutes = (totalSeconds % 3600L) / 60L
-            val seconds = totalSeconds % 60L
-            val durationText = if (hours > 0L) String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
-                else String.format(Locale.US, "%02d:%02d", minutes, seconds)
-            Text(durationText, color = AmoledPalette.TextPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold,
+            val durationText = formatVaultDuration(duration)
+            Text(durationText, color = AmoledPalette.TextPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold,
                 modifier = Modifier.align(if (durationAtTop) Alignment.TopStart else Alignment.BottomEnd)
-                    .padding(6.dp).clip(RoundedCornerShape(50))
-                    .background(AmoledPalette.Canvas.copy(alpha = 0.78f))
-                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(50))
-                    .padding(horizontal = 7.dp, vertical = 2.dp))
+                    .padding(6.dp).clip(AmoledPillShape)
+                    .background(AmoledPalette.Canvas.copy(alpha = 0.82f))
+                    .border(1.dp, AmoledPalette.Border, AmoledPillShape)
+                    .padding(horizontal = 7.dp, vertical = 3.dp))
         }
     }
 }
@@ -2565,7 +2569,8 @@ private fun VaultVideoThumbnail(
 @Composable
 private fun VaultDocumentThumbnail(item: VaultFileItem, modifier: Modifier = Modifier.size(104.dp), clipShape: Shape = RoundedCornerShape(12.dp), showBorder: Boolean = true) {
     val context = LocalContext.current
-    val isTextDocument = item.mimeType.startsWith("text/") || item.originalName.endsWith(".txt", ignoreCase = true)
+    val badgeLabel = vaultDocumentBadgeLabel(item.mimeType, item.originalName)
+    val isTextDocument = badgeLabel == "TXT"
     if (isTextDocument) {
         val snippet by produceState<String?>(initialValue = null, key1 = item.id) {
             value = withContext(Dispatchers.IO) {
@@ -2581,27 +2586,69 @@ private fun VaultDocumentThumbnail(item: VaultFileItem, modifier: Modifier = Mod
                 } catch (_: Exception) { null } finally { SecurityCrypto.deletePreviewIfTemporary(context, temp) }
             }
         }
-        Box(modifier.clip(clipShape).background(AmoledPalette.CardElevated).then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier).padding(7.dp)) {
-            Text(snippet?.ifBlank { AppLanguage.text(context, "Empty text file", "ملف نصي فارغ") } ?: AppLanguage.text(context, "Text document", "مستند نصي"), color = AmoledPalette.TextPrimary,
-                fontSize = 9.sp, lineHeight = 12.sp, maxLines = 8, overflow = TextOverflow.Ellipsis)
+        Box(
+            modifier.clip(clipShape).background(AmoledPalette.CardElevated)
+                .then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier)
+        ) {
+            Column(Modifier.fillMaxSize().padding(start = 8.dp, end = 8.dp, top = 28.dp, bottom = 8.dp)) {
+                Text(
+                    snippet?.ifBlank { AppLanguage.text(context, "Empty text file", "ملف نصي فارغ") }
+                        ?: AppLanguage.text(context, "Text document", "مستند نصي"),
+                    color = AmoledPalette.TextPrimary,
+                    fontSize = 10.5.sp,
+                    lineHeight = 14.sp,
+                    maxLines = 7,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Text(
+                "TXT",
+                color = AmoledPalette.Accent,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                    .clip(AmoledPillShape)
+                    .background(AmoledPalette.Canvas.copy(alpha = 0.82f))
+                    .border(1.dp, AmoledPalette.Border, AmoledPillShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
         }
     } else {
         val bitmap by produceState<Bitmap?>(initialValue = null, key1 = item.id) {
             value = withContext(Dispatchers.IO) { decodeVaultPdfThumbnail(context, item, 480) }
         }
-        if (bitmap != null) {
-            Image(bitmap!!.asImageBitmap(), contentDescription = AppLanguage.text(context, "First page of ${item.originalName}", "الصفحة الأولى من ${item.originalName}"),
-                contentScale = ContentScale.Crop, modifier = modifier.clip(clipShape).then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier))
-        } else {
-            Box(modifier.clip(clipShape).then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier).background(AmoledPalette.CardElevated),
-                contentAlignment = Alignment.Center) {
-                Icon(
-                    Icons.Default.PictureAsPdf,
-                    AppLanguage.text(context, "PDF document", "ملف PDF"),
-                    tint = AmoledPalette.Accent,
-                    modifier = Modifier.size(40.dp)
+        Box(
+            modifier.clip(clipShape).background(AmoledPalette.CardElevated)
+                .then(if (showBorder) Modifier.border(1.dp, AmoledPalette.Border, clipShape) else Modifier)
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap!!.asImageBitmap(),
+                    contentDescription = AppLanguage.text(context, "First page of ${item.originalName}", "الصفحة الأولى من ${item.originalName}"),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
                 )
+            } else {
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    Icon(
+                        Icons.Default.PictureAsPdf,
+                        AppLanguage.text(context, "PDF document", "ملف PDF"),
+                        tint = AmoledPalette.Accent,
+                        modifier = Modifier.size(40.dp)
+                    )
+                }
             }
+            Text(
+                "PDF",
+                color = AmoledPalette.Danger,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.align(Alignment.TopStart).padding(6.dp)
+                    .clip(AmoledPillShape)
+                    .background(AmoledPalette.Canvas.copy(alpha = 0.82f))
+                    .border(1.dp, AmoledPalette.Border, AmoledPillShape)
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            )
         }
     }
 }
