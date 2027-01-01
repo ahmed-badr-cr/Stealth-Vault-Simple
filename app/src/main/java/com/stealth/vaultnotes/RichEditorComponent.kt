@@ -1138,6 +1138,7 @@ fun NoteEditorScreen(
                             }
                         }, "AndroidBridge")
 
+                        val escapedPlaceholder = escapeHtmlAttribute(editorPlaceholderText(AppLanguage.getLanguage(context) == AppLanguage.ARABIC))
                         val editorHtml = """
                             <!DOCTYPE html>
                             <html dir="$textDirection">
@@ -1153,59 +1154,75 @@ fun NoteEditorScreen(
                                 }
                                 body {
                                     margin: 0;
-                                    padding: 16px;
+                                    padding: 18px 22px 48px 22px;
                                     min-height: 100%;
                                     background-color: #000000;
                                     color: #F4F7FA;
                                     caret-color: #38BDF8;
-                                    line-height: 1.6;
-                                    font-family: sans-serif;
-                                    font-size: 16px;
+                                    line-height: 1.72;
+                                    font-family: system-ui, -apple-system, Roboto, sans-serif;
+                                    font-size: 16.5px;
                                     outline: none;
                                     overflow-x: hidden;
                                     -webkit-overflow-scrolling: touch;
                                 }
                                 #editor {
-                                    min-height: calc(100vh - 32px);
+                                    position: relative;
+                                    max-width: 680px;
+                                    margin: 0 auto;
+                                    min-height: calc(100vh - 66px);
                                     outline: none;
                                     overflow-wrap: break-word;
                                     word-break: break-word;
                                 }
+                                #editor.is-empty::before {
+                                    content: attr(data-placeholder);
+                                    position: absolute;
+                                    top: 0;
+                                    left: 0;
+                                    right: 0;
+                                    color: #5D6675;
+                                    pointer-events: none;
+                                    user-select: none;
+                                    -webkit-user-select: none;
+                                }
                                 ::selection { background: rgba(56, 189, 248, 0.28); }
                                 ul, ol { padding-inline-start: 22px; margin: 6px 0; }
                                 p { margin: 0 0 8px 0; }
-                                h1 { font-size: 1.55em; font-weight: 700; margin: 12px 0 6px; line-height: 1.35; }
-                                h2 { font-size: 1.35em; font-weight: 700; margin: 10px 0 6px; line-height: 1.35; }
-                                h3 { font-size: 1.2em; font-weight: 700; margin: 8px 0 4px; line-height: 1.4; }
-                                h4, h5, h6 { font-size: 1.08em; font-weight: 700; margin: 6px 0 4px; line-height: 1.4; }
-                                blockquote { margin: 8px 0; padding: 6px 12px; border-inline-start: 3px solid #38BDF8; color: #CBD5E1; background: rgba(56, 189, 248, 0.08); border-radius: 4px; }
-                                pre { margin: 8px 0; padding: 10px 12px; background: #111827; border: 1px solid #1F2937; border-radius: 8px; overflow-x: auto; white-space: pre-wrap; font-family: monospace; font-size: 0.9em; }
-                                code { background: #111827; padding: 1px 4px; border-radius: 4px; font-family: monospace; font-size: 0.92em; }
-                                pre code { background: transparent; padding: 0; }
-                                hr { border: none; border-top: 1px solid #2A3241; margin: 12px 0; }
+                                h1 { font-size: 1.55em; font-weight: 700; margin: 16px 0 8px; line-height: 1.32; }
+                                h2 { font-size: 1.35em; font-weight: 700; margin: 14px 0 7px; line-height: 1.35; }
+                                h3 { font-size: 1.18em; font-weight: 700; margin: 12px 0 6px; line-height: 1.4; }
+                                h4, h5, h6 { font-size: 1.06em; font-weight: 700; margin: 10px 0 5px; line-height: 1.42; }
+                                blockquote { margin: 8px 0; padding: 6px 12px; border-inline-start: 3px solid #38BDF8; color: #CBD5E1; background: rgba(56, 189, 248, 0.08); border-radius: 6px; }
+                                pre { margin: 8px 0; padding: 10px 12px; background: #111318; border: 1px solid #222733; border-radius: 10px; overflow-x: auto; white-space: pre-wrap; font-family: monospace; font-size: 0.9em; }
+                                code { background: #171A21; border: 1px solid #222733; padding: 1px 5px; border-radius: 5px; font-family: monospace; font-size: 0.92em; }
+                                pre code { background: transparent; border: none; padding: 0; }
+                                hr { border: none; border-top: 1px solid #222733; margin: 16px 0; }
                                 a { color: #38BDF8; text-decoration: underline; }
                                 table { border-collapse: collapse; width: 100%; margin: 8px 0; font-size: 0.95em; }
-                                th, td { border: 1px solid #2A3241; padding: 6px 8px; text-align: start; vertical-align: top; }
-                                th { font-weight: 700; background: #111827; }
+                                th, td { border: 1px solid #222733; padding: 8px 10px; text-align: start; vertical-align: top; }
+                                th { font-weight: 700; background: #171A21; }
                                 img {
                                     max-width: 100%;
                                     height: auto;
-                                    border-radius: 8px;
-                                    margin: 8px 0;
+                                    display: block;
+                                    border-radius: 14px;
+                                    border: 1px solid #222733;
+                                    margin: 14px 0;
                                 }
                                 .todo-item {
                                     display: flex;
                                     align-items: flex-start;
                                     gap: 10px;
-                                    margin: 8px 0;
-                                    min-height: 24px;
+                                    margin: 9px 0;
+                                    min-height: 26px;
                                     width: 100%;
                                 }
                                 .todo-checkbox {
-                                    flex: 0 0 20px;
-                                    width: 20px;
-                                    height: 20px;
-                                    margin: 2px 0 0 0;
+                                    flex: 0 0 21px;
+                                    width: 21px;
+                                    height: 21px;
+                                    margin: 4px 0 0 0;
                                     accent-color: #38BDF8;
                                     cursor: pointer;
                                 }
@@ -1213,20 +1230,40 @@ fun NoteEditorScreen(
                                     display: block;
                                     flex: 1 1 auto;
                                     min-width: 0;
-                                    min-height: 24px;
+                                    min-height: 26px;
                                     outline: none;
                                     white-space: pre-wrap;
                                     overflow-wrap: anywhere;
+                                    transition: opacity 0.15s ease, color 0.15s ease;
+                                }
+                                .todo-checkbox:checked + .todo-text {
+                                    opacity: 0.52;
+                                    color: #8E98A8;
+                                    text-decoration: line-through;
+                                }
+                                @media print {
+                                    #editor { max-width: none !important; margin: 0 !important; }
+                                    #editor.is-empty::before { content: none !important; display: none !important; }
+                                    img { border: none !important; border-radius: 6px !important; }
+                                    .todo-checkbox:checked + .todo-text { color: #64748b !important; opacity: 0.72 !important; }
                                 }
                             </style>
                             </head>
                             <body>
-                            <div id="editor" dir="$textDirection" contenteditable="true" style="direction:$textDirection;"></div>
+                            <div id="editor" data-placeholder="$escapedPlaceholder" dir="$textDirection" contenteditable="true" style="direction:$textDirection;"></div>
                             <script>
                                 const editor = document.getElementById('editor');
                                 editor.innerHTML = (typeof AndroidBridge !== 'undefined' && typeof AndroidBridge.getInitialHtml === 'function')
                                     ? (AndroidBridge.getInitialHtml() || "")
                                     : "";
+
+                                function updateEmptyState() {
+                                    if (!editor) return;
+                                    const hasMediaOrStructure = editor.querySelector('img, table, hr, .todo-item, ul, ol, pre, blockquote') !== null;
+                                    const text = (editor.innerText || editor.textContent || '').replace(/\u200B/g, '').trim();
+                                    editor.classList.toggle('is-empty', !hasMediaOrStructure && text.length === 0);
+                                }
+                                updateEmptyState();
 
                                 const BLOCK_TAGS = {
                                     DIV: 1, P: 1, LI: 1, UL: 1, OL: 1, BLOCKQUOTE: 1, PRE: 1,
