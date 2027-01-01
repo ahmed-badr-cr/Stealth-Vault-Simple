@@ -1533,7 +1533,7 @@ fun SecretVaultScreen(
                                         vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder && it.isAlbumCover }
                                             ?: vaultFiles.firstOrNull { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO && it.subFolder == folder }
                                     } else null
-                                    if (coverItem != null) VaultFolderCoverIcon(item = coverItem)
+                                    if (coverItem != null) VaultFolderCoverIcon(item = coverItem, isSelected = isSelected)
                                     else Icon(Icons.Default.Folder, null, tint = if (isSelected) AmoledPalette.Accent else AmoledPalette.TextSecondary)
                                 },
                                 onSelectFolder = { folder -> currentSubFolder = folder; selectedIds.clear() },
