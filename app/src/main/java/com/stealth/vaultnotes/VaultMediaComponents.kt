@@ -157,7 +157,7 @@ fun VaultMediaGridTile(
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (model.isPhoto && !model.isTrashed && model.isAlbumCover) {
+                if ((model.isPhoto || model.isVideo) && !model.isTrashed && model.isAlbumCover) {
                     Box(
                         modifier = Modifier
                             .size(26.dp)
@@ -291,7 +291,7 @@ fun VaultMediaListRow(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                if (model.isPhoto && !model.isTrashed && model.isAlbumCover) {
+                if ((model.isPhoto || model.isVideo) && !model.isTrashed && model.isAlbumCover) {
                     Icon(
                         imageVector = Icons.Default.Star,
                         contentDescription = null,
@@ -429,7 +429,7 @@ fun VaultMediaItemActionSheet(
             HorizontalDivider(color = AmoledPalette.BorderSubtle)
 
             if (!model.isTrashed) {
-                if (model.isPhoto) {
+                if (model.isPhoto || model.isVideo) {
                     VaultMediaActionRow(
                         icon = Icons.Default.Star,
                         iconTint = AmoledPalette.PinAmber,
