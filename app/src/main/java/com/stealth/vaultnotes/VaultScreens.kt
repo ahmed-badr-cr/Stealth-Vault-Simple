@@ -1664,7 +1664,7 @@ fun SecretVaultScreen(
                                 AppLanguage.text(context, "Delete forever", "حذف نهائي")
                             )
                         }
-                        val hiddenNotesColumns = vaultHiddenNotesGridColumns(maxWidth.value.toInt(), useGrid = isWideLayout && isGridView)
+                        val hiddenNotesColumns = vaultHiddenNotesGridColumns(this@BoxWithConstraints.maxWidth.value.toInt(), useGrid = isWideLayout && isGridView)
                         val isGridMode = hiddenNotesColumns > 1
                         val onSecretNoteClick: (String) -> Unit = remember(showSecretTrash, secretNotesById) {
                             { id -> if (!showSecretTrash) secretNotesById[id]?.let { editingSecretNote = it } }
