@@ -304,22 +304,17 @@ private fun AmoledVaultBottomDock(
 @Composable
 private fun VaultRenameFileDialog(item: VaultFileItem, onDismiss: () -> Unit, onRename: (String) -> Unit) {
     val context = LocalContext.current
-    var value by remember(item.id) { mutableStateOf(splitFileNameAndExtension(item.originalName).first) }
-    val extension = remember(item.originalName) { splitFileNameAndExtension(item.originalName).second }
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), color = AmoledPalette.TextPrimary) },
-        text = { OutlinedTextField(value = value, onValueChange = { value = it }, singleLine = true,
-            suffix = { if (extension.isNotEmpty()) Text(ltrIsolate(extension), color = AmoledPalette.TextMuted) },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), colors = amoledOutlinedTextFieldColors()) },
-        confirmButton = { TextButton(onClick = {
-            val clean = value.trim()
-            val invalid = clean.isBlank() || clean.length > 80 || clean == "." || clean == ".." ||
-                clean.any { it in charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\u0000') }
-            if (invalid) Toast.makeText(context, AppLanguage.text(context, "Invalid file name.", "اسم الملف غير صالح."), Toast.LENGTH_SHORT).show()
-            else if (clean == splitFileNameAndExtension(item.originalName).first) onDismiss()
-            else onRename(clean + extension)
-        }) { Text(AppLanguage.text(context, "Save", "حفظ"), color = AmoledPalette.Accent) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء")) } })
+    val (baseName, extension) = remember(item.id, item.originalName) {
+        splitFileNameAndExtension(item.originalName)
+    }
+    AmoledRenameFileDialog(
+        context = context,
+        initialBaseName = baseName,
+        extension = extension,
+        ltrIsolate = ::ltrIsolate,
+        onDismiss = onDismiss,
+        onRename = onRename
+    )
 }
 
 @Composable
@@ -330,60 +325,62 @@ private fun VaultFileInfoDialog(item: VaultFileItem, dateFormatter: SimpleDateFo
         VaultMediaType.VIDEO -> AppLanguage.text(context, "Video", "فيديو")
         VaultMediaType.DOCUMENT -> AppLanguage.text(context, "Document", "مستند")
     }
-    val rows = buildList {
-        add(AppLanguage.text(context, "File name", "اسم الملف") to item.originalName)
+    val metadataRows = buildList {
         add(AppLanguage.text(context, "Type", "النوع") to "$media • ${item.mimeType}")
         add(AppLanguage.text(context, "Folder", "المجلد") to displayFolderName(context, item.subFolder))
         add(AppLanguage.text(context, "Size", "الحجم") to formatVaultFileSize(item.sizeBytes))
         add(AppLanguage.text(context, "Added", "تاريخ الإضافة") to dateFormatter.format(Date(item.addedAt)))
-        if (item.isTrashed) add(AppLanguage.text(context, "Status", "الحالة") to
-            AppLanguage.text(context, "In Trash (${daysRemainingInTrash(item.trashedAt)}d left)", "في المحذوفات (متبقي ${daysRemainingInTrash(item.trashedAt)} يوم)"))
         addAll(extraDetails)
     }
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
-        text = { Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            rows.forEachIndexed { index, pair ->
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(pair.first, color = AmoledPalette.TextMuted, fontSize = 12.sp)
-                    Text(pair.second, color = AmoledPalette.TextPrimary, fontSize = 14.sp)
-                }
-                if (index != rows.lastIndex) HorizontalDivider(color = AmoledPalette.Border)
-            }
-        } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.Accent) } })
+    val daysLeft = daysRemainingInTrash(item.trashedAt)
+    val trashStatusBadge = if (item.isTrashed) {
+        AppLanguage.text(context, "In Trash (${daysLeft}d left)", "في المحذوفات (متبقي $daysLeft يوم)")
+    } else {
+        null
+    }
+    val isTrashUrgent = item.isTrashed && isVaultTrashUrgent(daysLeft)
+    AmoledFileInfoDialog(
+        context = context,
+        mediaType = item.mediaType,
+        fileName = item.originalName,
+        metadataRows = metadataRows,
+        trashStatusBadge = trashStatusBadge,
+        isTrashUrgent = isTrashUrgent,
+        onDismiss = onDismiss
+    )
 }
 
 @Composable
 private fun VaultMoveFileToFolderDialog(item: VaultFileItem, subFolders: List<String>, onDismiss: () -> Unit, onSelectFolder: (String) -> Unit) {
     val context = LocalContext.current
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
-        text = { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-            items(subFolders.distinct(), key = { it }) { folder ->
-                val selected = folder == item.subFolder
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .then(if (selected) Modifier.border(1.dp, AmoledPalette.Accent, RoundedCornerShape(12.dp)) else Modifier)
-                    .clickable { if (selected) onDismiss() else onSelectFolder(folder) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Folder, null, tint = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary)
-                    Spacer(Modifier.width(12.dp))
-                    Text(displayFolderName(context, folder), color = if (selected) AmoledPalette.Accent else AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
-                    if (selected) Icon(Icons.Default.Check, null, tint = AmoledPalette.Accent)
-                }
-            }
-        } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+    AmoledMoveToFolderDialog(
+        context = context,
+        title = AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"),
+        subFolders = subFolders,
+        currentFolder = item.subFolder,
+        folderCounts = null,
+        folderDisplayName = { displayFolderName(context, it) },
+        onDismiss = onDismiss,
+        onSelectFolder = onSelectFolder
+    )
 }
 
 @Composable
 private fun VaultPermanentDeleteConfirmDialog(itemName: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val context = LocalContext.current
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
-        text = { Text(AppLanguage.text(context, "“$itemName” will be permanently deleted and cannot be recovered.", "سيتم حذف «$itemName» نهائيًا ولن يمكن استعادته."), color = AmoledPalette.TextSecondary) },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+    AmoledDestructiveConfirmDialog(
+        context = context,
+        title = AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"),
+        highlightText = itemName,
+        message = AppLanguage.text(
+            context,
+            "This item will be permanently deleted and cannot be recovered.",
+            "سيتم حذف هذا العنصر نهائيًا ولن يمكن استعادته."
+        ),
+        confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm
+    )
 }
 
 @Composable
@@ -397,321 +394,16 @@ private fun VaultSettingsDialog(
     onOpenDisableDecoy: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
-    var panicFlipEnabled by remember { mutableStateOf(VaultSettings.isPanicFlipEnabled(context)) }
-    var panicShakeEnabled by remember { mutableStateOf(VaultSettings.isPanicShakeEnabled(context)) }
-    var autoLockMinutes by remember { mutableIntStateOf(VaultSettings.getAutoLockMinutes(context)) }
-
-    fun notifySettingsChanged() {
-        (activity as? MainActivity)?.applyVaultSettings()
-    }
-
-    val storageStats = remember(vaultFiles, secretNotes) {
-        val photos = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO }
-        val videos = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.VIDEO }
-        val documents = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.DOCUMENT }
-        val trash = vaultFiles.filter { it.isTrashed }
-        val activeNotesCount = secretNotes.count { !it.isTrashed }
-        val trashedNotesCount = secretNotes.count { it.isTrashed }
-        listOf(
-            photos.size to photos.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            videos.size to videos.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            documents.size to documents.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            trash.size to trash.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-        ) to (activeNotesCount to trashedNotesCount)
-    }
-    val photoCount = storageStats.first[0].first
-    val photosBytes = storageStats.first[0].second
-    val videoCount = storageStats.first[1].first
-    val videosBytes = storageStats.first[1].second
-    val documentCount = storageStats.first[2].first
-    val docsBytes = storageStats.first[2].second
-    val trashCount = storageStats.first[3].first
-    val trashBytes = storageStats.first[3].second
-    val activeNotesCount = storageStats.second.first
-    val trashedNotesCount = storageStats.second.second
-    val totalMediaBytes = photosBytes + videosBytes + docsBytes + trashBytes
-    val totalFilesCount = vaultFiles.size
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = AmoledDialogShape,
-        containerColor = AmoledPalette.Card,
-        tonalElevation = 0.dp,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Settings, contentDescription = null, tint = AmoledPalette.Accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    AppLanguage.text(context, "Vault settings", "إعدادات الخزنة"),
-                    color = AmoledPalette.TextPrimary,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Panic lock gestures", "إيماءات القفل السريع"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(AmoledPalette.CardElevated)
-                            .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Flip phone face down", "قلب الهاتف لأسفل"), color = AmoledPalette.TextPrimary, fontSize = 13.sp)
-                                Text(AppLanguage.text(context, "Lock vault when placed screen-down", "قفل الخزنة عند قلب الشاشة للأسفل"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = panicFlipEnabled,
-                                onCheckedChange = { checked ->
-                                    panicFlipEnabled = checked
-                                    VaultSettings.setPanicFlipEnabled(context, checked)
-                                    notifySettingsChanged()
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = AmoledPalette.OnAccent,
-                                    checkedTrackColor = AmoledPalette.Accent,
-                                    uncheckedThumbColor = AmoledPalette.TextSecondary,
-                                    uncheckedTrackColor = AmoledPalette.Card,
-                                    uncheckedBorderColor = AmoledPalette.Border
-                                )
-                            )
-                        }
-                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Hard shake", "هزّ الهاتف بقوة"), color = AmoledPalette.TextPrimary, fontSize = 13.sp)
-                                Text(AppLanguage.text(context, "Lock vault on two quick shakes", "قفل الخزنة عند هزّتين سريعتين"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = panicShakeEnabled,
-                                onCheckedChange = { checked ->
-                                    panicShakeEnabled = checked
-                                    VaultSettings.setPanicShakeEnabled(context, checked)
-                                    notifySettingsChanged()
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = AmoledPalette.OnAccent,
-                                    checkedTrackColor = AmoledPalette.Accent,
-                                    uncheckedThumbColor = AmoledPalette.TextSecondary,
-                                    uncheckedTrackColor = AmoledPalette.Card,
-                                    uncheckedBorderColor = AmoledPalette.Border
-                                )
-                            )
-                        }
-                    }
-                    if (!panicFlipEnabled && !panicShakeEnabled) {
-                        Text(
-                            AppLanguage.text(context, "Panic sensor is turned off while both gestures are disabled.", "حساس الطوارئ متوقف طالما الإيماءتان معطّلتان."),
-                            color = AmoledPalette.TextMuted,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Inactivity auto-lock", "القفل التلقائي عند عدم الاستخدام"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        AppLanguage.text(context, "Automatically lock the vault after no touch activity.", "قفل الخزنة تلقائيًا بعد فترة بدون لمس."),
-                        color = AmoledPalette.TextMuted,
-                        fontSize = 11.sp
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        VaultSettings.AUTO_LOCK_OPTIONS.forEach { option ->
-                            val selected = autoLockMinutes == option
-                            val pillShape = RoundedCornerShape(50)
-                            val label = when (option) {
-                                0 -> AppLanguage.text(context, "Off", "معطّل")
-                                1 -> AppLanguage.text(context, "1m", "1 د")
-                                3 -> AppLanguage.text(context, "3m", "3 د")
-                                5 -> AppLanguage.text(context, "5m", "5 د")
-                                else -> option.toString()
-                            }
-                            Box(
-                                modifier = Modifier.weight(1f).height(38.dp)
-                                    .clip(pillShape)
-                                    .background(if (selected) AmoledPalette.AccentMuted else AmoledPalette.CardElevated)
-                                    .border(
-                                        1.dp,
-                                        if (selected) AmoledPalette.Accent.copy(alpha = 0.55f) else AmoledPalette.Border,
-                                        pillShape
-                                    )
-                                    .clickable {
-                                        autoLockMinutes = option
-                                        VaultSettings.setAutoLockMinutes(context, option)
-                                        notifySettingsChanged()
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    label,
-                                    color = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-                    }
-                }
-
-
-                if (!isDecoyMode) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(AppLanguage.text(context, "Decoy vault", "خزنة التمويه"), color = AmoledPalette.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text(AppLanguage.text(context, "Enter a secondary passcode in search to open an isolated decoy vault.", "أدخل رمزًا بديلًا في شريط البحث لفتح خزنة تمويه منفصلة ومعزولة."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        Column(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(AmoledPalette.CardElevated)
-                                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp)).padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Shield, contentDescription = null, tint = if (isDecoyConfigured) AmoledPalette.Accent else AmoledPalette.TextSecondary, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(9.dp))
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Decoy passcode active" else "Not configured", if (isDecoyConfigured) "رمز التمويه مفعّل" else "غير مفعّلة"), color = AmoledPalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Hidden automatically when unlocked in decoy mode." else "Create a separate empty space with its own passcode.", if (isDecoyConfigured) "تختفي الإعدادات تلقائيًا عند الدخول برمز التمويه." else "أنشئ مساحة منفصلة برمز مرور خاص بها."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                                }
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Button(
-                                    onClick = onOpenSetupDecoy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                                ) {
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Change decoy passcode" else "Set up decoy vault", if (isDecoyConfigured) "تغيير رمز التمويه" else "إعداد خزنة التمويه"), fontSize = 12.sp)
-                                }
-                                if (isDecoyConfigured) {
-                                    OutlinedButton(
-                                        onClick = onOpenDisableDecoy, shape = RoundedCornerShape(50),
-                                        border = BorderStroke(1.dp, AmoledPalette.Danger.copy(alpha = 0.45f)),
-                                        colors = ButtonDefaults.outlinedButtonColors(containerColor = AmoledPalette.DangerMuted, contentColor = AmoledPalette.Danger)
-                                    ) { Text(AppLanguage.text(context, "Disable", "تعطيل"), fontSize = 12.sp) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Storage breakdown", "تفاصيل المساحة"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(AmoledPalette.CardElevated)
-                            .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Total vault files", "إجمالي ملفات الخزنة"), color = AmoledPalette.TextSecondary, fontSize = 12.sp)
-                                Text(
-                                    AppLanguage.text(context, "$totalFilesCount file(s)", "$totalFilesCount ملف"),
-                                    color = AmoledPalette.TextMuted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                            Text(formatVaultFileSize(totalMediaBytes), color = AmoledPalette.Accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                        Box(
-                            modifier = Modifier.fillMaxWidth().height(8.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(AmoledPalette.Card)
-                        ) {
-                            if (totalMediaBytes > 0L) {
-                                Row(Modifier.fillMaxSize()) {
-                                    listOf(
-                                        Triple(photosBytes, AmoledPalette.Accent, "Photos"),
-                                        Triple(videosBytes, AmoledPalette.PinAmber, "Videos"),
-                                        Triple(docsBytes, AmoledPalette.Success, "Documents"),
-                                        Triple(trashBytes, AmoledPalette.Danger, "Vault Trash")
-                                    ).filter { it.first > 0L }.forEach { segment ->
-                                        Box(
-                                            modifier = Modifier.weight(
-                                                (segment.first.toFloat() / totalMediaBytes.toFloat()).coerceAtLeast(0.03f)
-                                            ).fillMaxHeight().background(segment.second)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        listOf(
-                            Triple(AppLanguage.text(context, "Photos", "الصور"), photoCount, photosBytes) to AmoledPalette.Accent,
-                            Triple(AppLanguage.text(context, "Videos", "الفيديوهات"), videoCount, videosBytes) to AmoledPalette.PinAmber,
-                            Triple(AppLanguage.text(context, "Documents", "المستندات"), documentCount, docsBytes) to AmoledPalette.Success,
-                            Triple(AppLanguage.text(context, "Vault Trash", "محذوفات الخزنة"), trashCount, trashBytes) to AmoledPalette.Danger
-                        ).forEach { (entry, color) ->
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).clip(CircleShape).background(color))
-                                Spacer(Modifier.width(8.dp))
-                                Text(entry.first, color = AmoledPalette.TextSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                                Text(entry.second.toString(), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(formatVaultFileSize(entry.third), color = AmoledPalette.TextPrimary, fontSize = 11.sp)
-                            }
-                        }
-
-                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.EnhancedEncryption, contentDescription = null, tint = AmoledPalette.TextSecondary, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(7.dp))
-                            Text(
-                                AppLanguage.text(context, "Hidden notes", "الملاحظات المخفية"),
-                                color = AmoledPalette.TextSecondary,
-                                fontSize = 11.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            val notesSummary = if (trashedNotesCount > 0) {
-                                AppLanguage.text(context, "$activeNotesCount active · $trashedNotesCount trash", "$activeNotesCount نشطة · $trashedNotesCount محذوفة")
-                            } else {
-                                AppLanguage.text(context, "$activeNotesCount active", "$activeNotesCount نشطة")
-                            }
-                            Text(notesSummary, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    AppLanguage.text(context, "Close", "إغلاق"),
-                    color = AmoledPalette.Accent,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
+    VaultSettingsBottomSheet(
+        activity = activity,
+        vaultFiles = vaultFiles,
+        secretNotes = secretNotes,
+        isDecoyMode = isDecoyMode,
+        isDecoyConfigured = isDecoyConfigured,
+        formatFileSize = ::formatVaultFileSize,
+        onOpenSetupDecoy = onOpenSetupDecoy,
+        onOpenDisableDecoy = onOpenDisableDecoy,
+        onDismiss = onDismiss
     )
 }
 
