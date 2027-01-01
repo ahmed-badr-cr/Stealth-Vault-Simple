@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
@@ -36,6 +35,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -76,8 +76,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -90,7 +88,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextOverflow
@@ -430,45 +430,58 @@ fun VaultSearchAndSortRow(
     val borderColor by animateColorAsState(if (focused) AmoledPalette.Accent else AmoledPalette.Border, label = "search border")
     val iconColor by animateColorAsState(if (focused) AmoledPalette.Accent else AmoledPalette.TextSecondary, label = "search icon")
     val field: @Composable () -> Unit = {
-        OutlinedTextField(
-            value = searchQuery,
-            onValueChange = onSearchQueryChange,
-            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
-            interactionSource = interaction,
-            shape = RoundedCornerShape(28.dp),
-            placeholder = { Text(AppLanguage.text(context, "Search inside vault...", "ابحث داخل الخزنة..."), color = AmoledPalette.TextSecondary) },
-            leadingIcon = { Icon(Icons.Default.Search, null, tint = iconColor) },
-            trailingIcon = {
-                AnimatedVisibility(visible = searchQuery.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
-                    IconButton(onClick = onClearSearch) {
-                        Icon(Icons.Default.Close, AppLanguage.text(context, "Clear search", "مسح البحث"), tint = AmoledPalette.TextSecondary)
+        Row(
+            modifier = Modifier.fillMaxWidth().height(48.dp).clip(RoundedCornerShape(24.dp))
+                .background(AmoledPalette.Card)
+                .border(1.dp, borderColor, RoundedCornerShape(24.dp))
+                .padding(start = 14.dp, end = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(Icons.Default.Search, contentDescription = null, tint = iconColor, modifier = Modifier.size(20.dp))
+            BasicTextField(
+                value = searchQuery,
+                onValueChange = onSearchQueryChange,
+                modifier = Modifier.weight(1f),
+                singleLine = true,
+                interactionSource = interaction,
+                textStyle = TextStyle(color = AmoledPalette.TextPrimary, fontSize = 14.sp),
+                cursorBrush = SolidColor(AmoledPalette.Accent),
+                keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false),
+                decorationBox = { innerTextField ->
+                    Box(contentAlignment = Alignment.CenterStart) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                AppLanguage.text(context, "Search inside vault...", "ابحث داخل الخزنة..."),
+                                color = AmoledPalette.TextSecondary,
+                                fontSize = 14.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        innerTextField()
                     }
                 }
-            },
-            singleLine = true,
-            keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.None, autoCorrect = false),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedBorderColor = borderColor,
-                unfocusedBorderColor = borderColor,
-                focusedContainerColor = AmoledPalette.Card,
-                unfocusedContainerColor = AmoledPalette.Card,
-                focusedTextColor = AmoledPalette.TextPrimary,
-                unfocusedTextColor = AmoledPalette.TextPrimary
             )
-        )
+            AnimatedVisibility(visible = searchQuery.isNotEmpty(), enter = fadeIn() + scaleIn(), exit = fadeOut() + scaleOut()) {
+                IconButton(onClick = onClearSearch, modifier = Modifier.size(34.dp)) {
+                    Icon(Icons.Default.Close, AppLanguage.text(context, "Clear search", "مسح البحث"), tint = AmoledPalette.TextSecondary, modifier = Modifier.size(18.dp))
+                }
+            }
+        }
     }
     if (isWideLayout) {
         Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { field() }
             Row(
-                modifier = Modifier.height(56.dp).clip(RoundedCornerShape(28.dp)).background(AmoledPalette.Card)
-                    .border(1.dp, AmoledPalette.BorderSubtle, RoundedCornerShape(28.dp))
+                modifier = Modifier.height(48.dp).clip(RoundedCornerShape(24.dp)).background(AmoledPalette.Card)
+                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(24.dp))
                     .clickable(onClick = onCycleSort).padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 Icon(Icons.Default.Sort, null, tint = AmoledPalette.Accent, modifier = Modifier.size(16.dp))
-                Text(vaultSortLabel(sortOption, AppLanguage.getLanguage(context) == AppLanguage.ARABIC), color = AmoledPalette.TextPrimary, fontSize = 12.sp)
+                Text(vaultSortLabel(sortOption, AppLanguage.getLanguage(context) == AppLanguage.ARABIC), color = AmoledPalette.TextPrimary, fontSize = 12.sp, maxLines = 1)
                 Text(itemCount.toString(), color = AmoledPalette.TextSecondary, fontSize = 11.sp)
             }
         }
