@@ -1453,6 +1453,60 @@ fun NoteEditorScreen(
                                         if (selection) { selection.removeAllRanges(); selection.addRange(range); }
                                     }
                                 }
+                                function getEditorContentBottom() {
+                                    let last = editor.lastChild;
+                                    while (last && last.nodeType === Node.TEXT_NODE && !(last.nodeValue || "").trim()) {
+                                        last = last.previousSibling;
+                                    }
+                                    if (!last) return null;
+                                    if (last.nodeType === Node.ELEMENT_NODE) {
+                                        const rect = last.getBoundingClientRect();
+                                        return rect && (rect.width > 0 || rect.height > 0) ? rect.bottom : null;
+                                    }
+                                    if (last.nodeType === Node.TEXT_NODE) {
+                                        const range = document.createRange();
+                                        range.setStart(last, (last.nodeValue || "").length);
+                                        range.collapse(true);
+                                        const rect = range.getBoundingClientRect();
+                                        return rect && (rect.width > 0 || rect.height > 0) ? rect.bottom : null;
+                                    }
+                                    return null;
+                                }
+                                function placeCaretAtEndOfEditor() {
+                                    editor.focus();
+                                    const selection = window.getSelection();
+                                    if (!selection) return;
+                                    let last = editor.lastChild;
+                                    while (last && last.nodeType === Node.TEXT_NODE && !(last.nodeValue || "").trim()) {
+                                        last = last.previousSibling;
+                                    }
+                                    const range = document.createRange();
+                                    if (!last) {
+                                        range.selectNodeContents(editor);
+                                        range.collapse(false);
+                                    } else if (last.nodeType === Node.TEXT_NODE) {
+                                        range.setStart(last, (last.nodeValue || "").length);
+                                        range.collapse(true);
+                                    } else if (last.nodeType === Node.ELEMENT_NODE &&
+                                        last.getAttribute("contenteditable") !== "false" &&
+                                        ["IMG", "HR", "TABLE", "VIDEO", "AUDIO", "IFRAME"].indexOf(last.tagName) === -1) {
+                                        if (last.childNodes.length === 1 &&
+                                            last.firstChild.nodeType === Node.ELEMENT_NODE &&
+                                            last.firstChild.tagName === "BR") {
+                                            range.setStart(last, 0);
+                                            range.collapse(true);
+                                        } else {
+                                            range.selectNodeContents(last);
+                                            range.collapse(false);
+                                        }
+                                    } else {
+                                        range.setStartAfter(last);
+                                        range.collapse(true);
+                                    }
+                                    selection.removeAllRanges();
+                                    selection.addRange(range);
+                                    savedSelectionRange = range.cloneRange();
+                                }
                                 function pushStatsOnly() {
                                     if (statsTimer !== null) { clearTimeout(statsTimer); statsTimer = null; }
                                     const text = extractPlainText(editor);
@@ -3264,12 +3318,24 @@ fun NoteEditorScreen(
 
                                 document.addEventListener("click", function(event) {
                                     const target = event.target;
-                                    if (!target || editor.contains(target)) return;
-                                    if (target.closest && target.closest("input, button, a, textarea, select, [contenteditable='true']")) return;
-                                    if (target !== document.body && target !== document.documentElement) return;
-                                    if (event.clientY < editor.getBoundingClientRect().bottom) return;
-                                    editor.focus();
+                                    const selection = window.getSelection();
+                                    if (selection && !selection.isCollapsed) return;
+                                    if (!target) return;
+                                    const editorRect = editor.getBoundingClientRect();
+                                    const isBelowEditor = (target === document.body || target === document.documentElement) &&
+                                        event.clientY >= editorRect.bottom;
+                                    const contentBottom = target === editor ? getEditorContentBottom() : null;
+                                    const isBelowContentInsideEditor = target === editor &&
+                                        contentBottom !== null && event.clientY > contentBottom + 4;
+                                    if (!isBelowEditor && !isBelowContentInsideEditor) return;
+                                    placeCaretAtEndOfEditor();
                                     AndroidBridge.requestKeyboard();
+                                    requestAnimationFrame(function() {
+                                        const currentSelection = window.getSelection();
+                                        if (currentSelection && currentSelection.isCollapsed) {
+                                            placeCaretAtEndOfEditor();
+                                        }
+                                    });
                                 });
 
                                 function clearHighlight() {
