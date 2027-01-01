@@ -747,8 +747,16 @@ fun SecretVaultScreen(
     val restoreLocationPrefs = remember { context.getSharedPreferences("vault_restore_preferences", Context.MODE_PRIVATE) }
     val restoreTreeUriKey = if (isDecoyMode) "decoy_restore_tree_uri" else "last_restore_tree_uri"
     val otherRestoreTreeUriKey = if (isDecoyMode) "last_restore_tree_uri" else "decoy_restore_tree_uri"
-    val gridViewPrefKey = if (isDecoyMode) "decoy_grid_view" else "grid_view"
-    var isGridView by remember(gridViewPrefKey) { mutableStateOf(vaultViewPrefs.getBoolean(gridViewPrefKey, false)) }
+    val legacyGridViewPrefKey = if (isDecoyMode) "decoy_grid_view" else "grid_view"
+    val tabGridViewPrefKey = vaultGridPrefKeyForTab(isDecoyMode, currentTab)
+    var isGridView by remember(tabGridViewPrefKey) {
+        mutableStateOf(
+            vaultViewPrefs.getBoolean(
+                tabGridViewPrefKey,
+                vaultViewPrefs.getBoolean(legacyGridViewPrefKey, false)
+            )
+        )
+    }
     var currentSubFolder by remember { mutableStateOf("General") }
     var showSecretTrash by remember { mutableStateOf(false) }
     var showVaultOverflowMenu by remember { mutableStateOf(false) }
@@ -1425,7 +1433,10 @@ fun SecretVaultScreen(
                         else filteredFiles.forEach { item -> if (item.id !in selectedIds) selectedIds.add(item.id) }
                     },
                     onExitTrash = { if (currentTab == 3 && showSecretTrash) showSecretTrash = false else if (currentTab == 4) currentTab = 0 },
-                    onToggleGridView = { isGridView = !isGridView; vaultViewPrefs.edit().putBoolean(gridViewPrefKey, isGridView).apply() },
+                    onToggleGridView = {
+                        isGridView = !isGridView
+                        vaultViewPrefs.edit().putBoolean(tabGridViewPrefKey, isGridView).apply()
+                    },
                     onOverflowMenuChange = { showVaultOverflowMenu = it },
                     onSelectAllFromMenu = { selectedIds.addAll(filteredFiles.map { it.id }); showVaultOverflowMenu = false },
                     onCycleSort = { cycleVaultSort(); showVaultOverflowMenu = false },
@@ -1664,7 +1675,7 @@ fun SecretVaultScreen(
                                 AppLanguage.text(context, "Delete forever", "حذف نهائي")
                             )
                         }
-                        val hiddenNotesColumns = vaultHiddenNotesGridColumns(this@BoxWithConstraints.maxWidth.value.toInt(), useGrid = isWideLayout && isGridView)
+                        val hiddenNotesColumns = vaultHiddenNotesGridColumns(this@BoxWithConstraints.maxWidth.value.toInt(), useGrid = isGridView)
                         val isGridMode = hiddenNotesColumns > 1
                         val onSecretNoteClick: (String) -> Unit = remember(showSecretTrash, secretNotesById) {
                             { id -> if (!showSecretTrash) secretNotesById[id]?.let { editingSecretNote = it } }
