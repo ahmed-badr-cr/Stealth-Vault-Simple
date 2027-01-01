@@ -61,3 +61,14 @@ data class VaultMediaTileModel(
     val isVideo: Boolean,
     val isDocument: Boolean
 )
+fun vaultGridPrefKeyForTab(isDecoyMode: Boolean, tab: Int): String {
+    val prefix = if (isDecoyMode) "decoy_grid_view" else "grid_view"
+    return when (tab) {
+        0 -> "${prefix}_photos"
+        1 -> "${prefix}_videos"
+        2 -> "${prefix}_docs"
+        3 -> "${prefix}_notes"
+        4 -> "${prefix}_trash"
+        else -> "${prefix}_tab_$tab"
+    }
+}
