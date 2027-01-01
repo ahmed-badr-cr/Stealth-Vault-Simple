@@ -41,7 +41,15 @@ object AmoledPalette {
     val DangerMuted = Color(0xFF2C1219)
     val Success = Color(0xFF34D399)
     val SuccessMuted = Color(0xFF0E2920)
+    val BorderSubtle = Color(0xFF1A1E28)
+    val SurfaceTint = Color(0xFF141820)
+    val AccentGlow = Color(0x1A38BDF8)
+    val PinTint = Color(0x0AFBBF24)
+    val PinBorder = Color(0x47FBBF24)
 }
+
+val WideLayoutBreakpoint: Dp = 520.dp
+fun isWideScreenWidth(maxWidth: Dp): Boolean = maxWidth >= WideLayoutBreakpoint
 
 val AmoledDialogShape: Shape = RoundedCornerShape(24.dp)
 val AmoledCardShape: Shape = RoundedCornerShape(20.dp)
