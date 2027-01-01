@@ -1583,14 +1583,6 @@ fun SecretVaultScreen(
                             )
                             Spacer(Modifier.height(8.dp))
                         }
-                                Icon(Icons.Default.CreateNewFolder, contentDescription = AppLanguage.text(context, "New album / subfolder", "ألبوم / مجلد فرعي جديد"), tint = AmoledPalette.Accent, modifier = Modifier.size(16.dp))
-                                Text(AppLanguage.text(context, "New", "جديد"), color = AmoledPalette.Accent, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                    }
-                    Spacer(Modifier.height(8.dp))
-                }
-
                 // قسم النوتس السرية المشفرة (Hidden Notes)
                 if (currentTab == 3) {
                     val displayedSecretNotes = remember(secretNotes, showSecretTrash, searchQuery, sortOption) {
@@ -1607,7 +1599,6 @@ fun SecretVaultScreen(
                     }
 
                     if (displayedSecretNotes.isEmpty()) {
-                        Column(Modifier.fillMaxSize()) {
                             VaultEmptyStateCard(
                                 icon = when {
                                     searchQuery.isNotBlank() -> Icons.Default.SearchOff
@@ -1638,7 +1629,6 @@ fun SecretVaultScreen(
                                 },
                                 modifier = Modifier.weight(1f)
                             )
-                        }
                     } else {
                         val secretNotesNowMs = remember(displayedSecretNotes, showSecretTrash, currentLanguage) { System.currentTimeMillis() }
                         val secretNotesById = remember(displayedSecretNotes) { displayedSecretNotes.associateBy { it.id } }
@@ -1699,7 +1689,6 @@ fun SecretVaultScreen(
                             { id -> pendingPermanentDeleteSecretNote = secretNotesById[id] }
                         }
 
-                        Column(Modifier.fillMaxSize()) {
                             LazyVerticalGrid(
                                 state = hiddenNotesGridState,
                                 columns = GridCells.Fixed(hiddenNotesColumns),
@@ -1746,11 +1735,9 @@ fun SecretVaultScreen(
                                     }
                                 }
                             }
-                        }
                     }
                 } else {
                     // عرض الصور والفيديوهات والمستندات وسلة المهملات
-                    Column(Modifier.fillMaxSize()) {
                         if (filteredFiles.isEmpty()) {
                             VaultEmptyStateCard(
                                 icon = when {
@@ -1908,8 +1895,12 @@ fun SecretVaultScreen(
                             }
                         }
                         }
+                }
+
                     }
                 }
+            }
+        }
 
                 secretNoteActionSheetItem?.let { sheetNote ->
                     PublicNoteActionSheet(
