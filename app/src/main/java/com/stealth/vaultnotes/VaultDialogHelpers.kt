@@ -75,9 +75,28 @@ fun doNonEmptyPasscodesMatch(first: String, second: String): Boolean =
     first.trim().isNotEmpty() && first.trim() == second.trim()
 
 fun computeStorageSegmentWeights(bytesList: List<Long>): List<Float> {
-    val total = bytesList.filter { it > 0L }.sum()
-    if (total <= 0L) return emptyList()
-    return bytesList.filter { it > 0L }.map { (it.toFloat() / total.toFloat()).coerceAtLeast(0.03f) }
+    val positive = bytesList.filter { it > 0L }
+    if (positive.isEmpty()) return emptyList()
+    if (positive.size == 1) return listOf(1f)
+    val total = positive.sum().toFloat()
+    val minWeight = 0.03f
+    val raw = positive.map { it.toFloat() / total }
+    val flooredIndices = mutableSetOf<Int>()
+    while (true) {
+        val remainingBudget = (1f - flooredIndices.size * minWeight).coerceAtLeast(0f)
+        val freeTotal = raw.indices.filter { it !in flooredIndices }.sumOf { raw[it].toDouble() }.toFloat()
+        if (freeTotal <= 0f) break
+        val newlyFloored = raw.indices.filter { it !in flooredIndices && (raw[it] / freeTotal) * remainingBudget < minWeight }
+        if (newlyFloored.isEmpty()) break
+        flooredIndices.addAll(newlyFloored)
+    }
+    val remainingBudget = (1f - flooredIndices.size * minWeight).coerceAtLeast(0f)
+    val freeTotal = raw.indices.filter { it !in flooredIndices }.sumOf { raw[it].toDouble() }.toFloat()
+    return raw.indices.map { index ->
+        if (index in flooredIndices) minWeight
+        else if (freeTotal > 0f) (raw[index] / freeTotal) * remainingBudget
+        else 0f
+    }
 }
 
 fun formatAutoLockOptionLabel(minutes: Int, isArabic: Boolean): String = when (minutes) {
