@@ -1750,8 +1750,8 @@ fun SecretVaultScreen(
                     }
                 } else {
                     // عرض الصور والفيديوهات والمستندات وسلة المهملات
-                    if (filteredFiles.isEmpty()) {
-                        Column(Modifier.fillMaxSize()) {
+                    Column(Modifier.fillMaxSize()) {
+                        if (filteredFiles.isEmpty()) {
                             VaultEmptyStateCard(
                                 icon = when {
                                     searchQuery.isNotBlank() -> Icons.Default.SearchOff
@@ -1792,8 +1792,7 @@ fun SecretVaultScreen(
                                 },
                                 modifier = Modifier.weight(1f)
                             )
-                        }
-                    } else {
+                        } else {
                         val mediaNowMs = remember(filteredFiles, currentTab, currentLanguage) { System.currentTimeMillis() }
                         val filesById = remember(filteredFiles) { filteredFiles.associateBy { it.id } }
                         val mediaTileModels: List<VaultMediaTileModel> = remember(filteredFiles, isArabic, mediaNowMs) {
@@ -1907,6 +1906,7 @@ fun SecretVaultScreen(
                                     )
                                 }
                             }
+                        }
                         }
                     }
                 }
