@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.size
@@ -432,9 +433,9 @@ fun VaultSearchAndSortRow(
         OutlinedTextField(
             value = searchQuery,
             onValueChange = onSearchQueryChange,
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp),
             interactionSource = interaction,
-            shape = RoundedCornerShape(24.dp),
+            shape = RoundedCornerShape(28.dp),
             placeholder = { Text(AppLanguage.text(context, "Search inside vault...", "ابحث داخل الخزنة..."), color = AmoledPalette.TextSecondary) },
             leadingIcon = { Icon(Icons.Default.Search, null, tint = iconColor) },
             trailingIcon = {
@@ -460,8 +461,8 @@ fun VaultSearchAndSortRow(
         Row(modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.weight(1f)) { field() }
             Row(
-                modifier = Modifier.height(48.dp).clip(RoundedCornerShape(20.dp)).background(AmoledPalette.Card)
-                    .border(1.dp, AmoledPalette.BorderSubtle, RoundedCornerShape(20.dp))
+                modifier = Modifier.height(56.dp).clip(RoundedCornerShape(28.dp)).background(AmoledPalette.Card)
+                    .border(1.dp, AmoledPalette.BorderSubtle, RoundedCornerShape(28.dp))
                     .clickable(onClick = onCycleSort).padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
