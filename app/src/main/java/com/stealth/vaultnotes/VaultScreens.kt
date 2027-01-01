@@ -304,22 +304,17 @@ private fun AmoledVaultBottomDock(
 @Composable
 private fun VaultRenameFileDialog(item: VaultFileItem, onDismiss: () -> Unit, onRename: (String) -> Unit) {
     val context = LocalContext.current
-    var value by remember(item.id) { mutableStateOf(splitFileNameAndExtension(item.originalName).first) }
-    val extension = remember(item.originalName) { splitFileNameAndExtension(item.originalName).second }
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Rename file", "إعادة تسمية الملف"), color = AmoledPalette.TextPrimary) },
-        text = { OutlinedTextField(value = value, onValueChange = { value = it }, singleLine = true,
-            suffix = { if (extension.isNotEmpty()) Text(ltrIsolate(extension), color = AmoledPalette.TextMuted) },
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), colors = amoledOutlinedTextFieldColors()) },
-        confirmButton = { TextButton(onClick = {
-            val clean = value.trim()
-            val invalid = clean.isBlank() || clean.length > 80 || clean == "." || clean == ".." ||
-                clean.any { it in charArrayOf('/', '\\', ':', '*', '?', '"', '<', '>', '|', '\u0000') }
-            if (invalid) Toast.makeText(context, AppLanguage.text(context, "Invalid file name.", "اسم الملف غير صالح."), Toast.LENGTH_SHORT).show()
-            else if (clean == splitFileNameAndExtension(item.originalName).first) onDismiss()
-            else onRename(clean + extension)
-        }) { Text(AppLanguage.text(context, "Save", "حفظ"), color = AmoledPalette.Accent) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء")) } })
+    val (baseName, extension) = remember(item.id, item.originalName) {
+        splitFileNameAndExtension(item.originalName)
+    }
+    AmoledRenameFileDialog(
+        context = context,
+        initialBaseName = baseName,
+        extension = extension,
+        ltrIsolate = ::ltrIsolate,
+        onDismiss = onDismiss,
+        onRename = onRename
+    )
 }
 
 @Composable
@@ -330,60 +325,62 @@ private fun VaultFileInfoDialog(item: VaultFileItem, dateFormatter: SimpleDateFo
         VaultMediaType.VIDEO -> AppLanguage.text(context, "Video", "فيديو")
         VaultMediaType.DOCUMENT -> AppLanguage.text(context, "Document", "مستند")
     }
-    val rows = buildList {
-        add(AppLanguage.text(context, "File name", "اسم الملف") to item.originalName)
+    val metadataRows = buildList {
         add(AppLanguage.text(context, "Type", "النوع") to "$media • ${item.mimeType}")
         add(AppLanguage.text(context, "Folder", "المجلد") to displayFolderName(context, item.subFolder))
         add(AppLanguage.text(context, "Size", "الحجم") to formatVaultFileSize(item.sizeBytes))
         add(AppLanguage.text(context, "Added", "تاريخ الإضافة") to dateFormatter.format(Date(item.addedAt)))
-        if (item.isTrashed) add(AppLanguage.text(context, "Status", "الحالة") to
-            AppLanguage.text(context, "In Trash (${daysRemainingInTrash(item.trashedAt)}d left)", "في المحذوفات (متبقي ${daysRemainingInTrash(item.trashedAt)} يوم)"))
         addAll(extraDetails)
     }
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
-        text = { Column(Modifier.fillMaxWidth().heightIn(max = 420.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            rows.forEachIndexed { index, pair ->
-                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                    Text(pair.first, color = AmoledPalette.TextMuted, fontSize = 12.sp)
-                    Text(pair.second, color = AmoledPalette.TextPrimary, fontSize = 14.sp)
-                }
-                if (index != rows.lastIndex) HorizontalDivider(color = AmoledPalette.Border)
-            }
-        } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.Accent) } })
+    val daysLeft = daysRemainingInTrash(item.trashedAt)
+    val trashStatusBadge = if (item.isTrashed) {
+        AppLanguage.text(context, "In Trash (${daysLeft}d left)", "في المحذوفات (متبقي $daysLeft يوم)")
+    } else {
+        null
+    }
+    val isTrashUrgent = item.isTrashed && isVaultTrashUrgent(daysLeft)
+    AmoledFileInfoDialog(
+        context = context,
+        mediaType = item.mediaType,
+        fileName = item.originalName,
+        metadataRows = metadataRows,
+        trashStatusBadge = trashStatusBadge,
+        isTrashUrgent = isTrashUrgent,
+        onDismiss = onDismiss
+    )
 }
 
 @Composable
 private fun VaultMoveFileToFolderDialog(item: VaultFileItem, subFolders: List<String>, onDismiss: () -> Unit, onSelectFolder: (String) -> Unit) {
     val context = LocalContext.current
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
-        text = { LazyColumn(Modifier.fillMaxWidth().heightIn(max = 360.dp)) {
-            items(subFolders.distinct(), key = { it }) { folder ->
-                val selected = folder == item.subFolder
-                Row(Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp))
-                    .then(if (selected) Modifier.border(1.dp, AmoledPalette.Accent, RoundedCornerShape(12.dp)) else Modifier)
-                    .clickable { if (selected) onDismiss() else onSelectFolder(folder) }.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.Folder, null, tint = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary)
-                    Spacer(Modifier.width(12.dp))
-                    Text(displayFolderName(context, folder), color = if (selected) AmoledPalette.Accent else AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
-                    if (selected) Icon(Icons.Default.Check, null, tint = AmoledPalette.Accent)
-                }
-            }
-        } },
-        confirmButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+    AmoledMoveToFolderDialog(
+        context = context,
+        title = AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"),
+        subFolders = subFolders,
+        currentFolder = item.subFolder,
+        folderCounts = null,
+        folderDisplayName = { displayFolderName(context, it) },
+        onDismiss = onDismiss,
+        onSelectFolder = onSelectFolder
+    )
 }
 
 @Composable
 private fun VaultPermanentDeleteConfirmDialog(itemName: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val context = LocalContext.current
-    AlertDialog(onDismissRequest = onDismiss, shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
-        text = { Text(AppLanguage.text(context, "“$itemName” will be permanently deleted and cannot be recovered.", "سيتم حذف «$itemName» نهائيًا ولن يمكن استعادته."), color = AmoledPalette.TextSecondary) },
-        confirmButton = { TextButton(onClick = onConfirm) { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } })
+    AmoledDestructiveConfirmDialog(
+        context = context,
+        title = AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"),
+        highlightText = itemName,
+        message = AppLanguage.text(
+            context,
+            "This item will be permanently deleted and cannot be recovered.",
+            "سيتم حذف هذا العنصر نهائيًا ولن يمكن استعادته."
+        ),
+        confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"),
+        onDismiss = onDismiss,
+        onConfirm = onConfirm
+    )
 }
 
 @Composable
@@ -397,321 +394,16 @@ private fun VaultSettingsDialog(
     onOpenDisableDecoy: () -> Unit,
     onDismiss: () -> Unit
 ) {
-    val context = LocalContext.current
-    var panicFlipEnabled by remember { mutableStateOf(VaultSettings.isPanicFlipEnabled(context)) }
-    var panicShakeEnabled by remember { mutableStateOf(VaultSettings.isPanicShakeEnabled(context)) }
-    var autoLockMinutes by remember { mutableIntStateOf(VaultSettings.getAutoLockMinutes(context)) }
-
-    fun notifySettingsChanged() {
-        (activity as? MainActivity)?.applyVaultSettings()
-    }
-
-    val storageStats = remember(vaultFiles, secretNotes) {
-        val photos = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.PHOTO }
-        val videos = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.VIDEO }
-        val documents = vaultFiles.filter { !it.isTrashed && it.mediaType == VaultMediaType.DOCUMENT }
-        val trash = vaultFiles.filter { it.isTrashed }
-        val activeNotesCount = secretNotes.count { !it.isTrashed }
-        val trashedNotesCount = secretNotes.count { it.isTrashed }
-        listOf(
-            photos.size to photos.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            videos.size to videos.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            documents.size to documents.sumOf { it.sizeBytes.coerceAtLeast(0L) },
-            trash.size to trash.sumOf { it.sizeBytes.coerceAtLeast(0L) }
-        ) to (activeNotesCount to trashedNotesCount)
-    }
-    val photoCount = storageStats.first[0].first
-    val photosBytes = storageStats.first[0].second
-    val videoCount = storageStats.first[1].first
-    val videosBytes = storageStats.first[1].second
-    val documentCount = storageStats.first[2].first
-    val docsBytes = storageStats.first[2].second
-    val trashCount = storageStats.first[3].first
-    val trashBytes = storageStats.first[3].second
-    val activeNotesCount = storageStats.second.first
-    val trashedNotesCount = storageStats.second.second
-    val totalMediaBytes = photosBytes + videosBytes + docsBytes + trashBytes
-    val totalFilesCount = vaultFiles.size
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        shape = AmoledDialogShape,
-        containerColor = AmoledPalette.Card,
-        tonalElevation = 0.dp,
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Default.Settings, contentDescription = null, tint = AmoledPalette.Accent, modifier = Modifier.size(20.dp))
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    AppLanguage.text(context, "Vault settings", "إعدادات الخزنة"),
-                    color = AmoledPalette.TextPrimary,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        },
-        text = {
-            Column(
-                modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Panic lock gestures", "إيماءات القفل السريع"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(AmoledPalette.CardElevated)
-                            .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 12.dp, vertical = 4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Flip phone face down", "قلب الهاتف لأسفل"), color = AmoledPalette.TextPrimary, fontSize = 13.sp)
-                                Text(AppLanguage.text(context, "Lock vault when placed screen-down", "قفل الخزنة عند قلب الشاشة للأسفل"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = panicFlipEnabled,
-                                onCheckedChange = { checked ->
-                                    panicFlipEnabled = checked
-                                    VaultSettings.setPanicFlipEnabled(context, checked)
-                                    notifySettingsChanged()
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = AmoledPalette.OnAccent,
-                                    checkedTrackColor = AmoledPalette.Accent,
-                                    uncheckedThumbColor = AmoledPalette.TextSecondary,
-                                    uncheckedTrackColor = AmoledPalette.Card,
-                                    uncheckedBorderColor = AmoledPalette.Border
-                                )
-                            )
-                        }
-                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Hard shake", "هزّ الهاتف بقوة"), color = AmoledPalette.TextPrimary, fontSize = 13.sp)
-                                Text(AppLanguage.text(context, "Lock vault on two quick shakes", "قفل الخزنة عند هزّتين سريعتين"), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                            }
-                            Switch(
-                                checked = panicShakeEnabled,
-                                onCheckedChange = { checked ->
-                                    panicShakeEnabled = checked
-                                    VaultSettings.setPanicShakeEnabled(context, checked)
-                                    notifySettingsChanged()
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = AmoledPalette.OnAccent,
-                                    checkedTrackColor = AmoledPalette.Accent,
-                                    uncheckedThumbColor = AmoledPalette.TextSecondary,
-                                    uncheckedTrackColor = AmoledPalette.Card,
-                                    uncheckedBorderColor = AmoledPalette.Border
-                                )
-                            )
-                        }
-                    }
-                    if (!panicFlipEnabled && !panicShakeEnabled) {
-                        Text(
-                            AppLanguage.text(context, "Panic sensor is turned off while both gestures are disabled.", "حساس الطوارئ متوقف طالما الإيماءتان معطّلتان."),
-                            color = AmoledPalette.TextMuted,
-                            fontSize = 11.sp
-                        )
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Inactivity auto-lock", "القفل التلقائي عند عدم الاستخدام"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        AppLanguage.text(context, "Automatically lock the vault after no touch activity.", "قفل الخزنة تلقائيًا بعد فترة بدون لمس."),
-                        color = AmoledPalette.TextMuted,
-                        fontSize = 11.sp
-                    )
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        VaultSettings.AUTO_LOCK_OPTIONS.forEach { option ->
-                            val selected = autoLockMinutes == option
-                            val pillShape = RoundedCornerShape(50)
-                            val label = when (option) {
-                                0 -> AppLanguage.text(context, "Off", "معطّل")
-                                1 -> AppLanguage.text(context, "1m", "1 د")
-                                3 -> AppLanguage.text(context, "3m", "3 د")
-                                5 -> AppLanguage.text(context, "5m", "5 د")
-                                else -> option.toString()
-                            }
-                            Box(
-                                modifier = Modifier.weight(1f).height(38.dp)
-                                    .clip(pillShape)
-                                    .background(if (selected) AmoledPalette.AccentMuted else AmoledPalette.CardElevated)
-                                    .border(
-                                        1.dp,
-                                        if (selected) AmoledPalette.Accent.copy(alpha = 0.55f) else AmoledPalette.Border,
-                                        pillShape
-                                    )
-                                    .clickable {
-                                        autoLockMinutes = option
-                                        VaultSettings.setAutoLockMinutes(context, option)
-                                        notifySettingsChanged()
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    label,
-                                    color = if (selected) AmoledPalette.Accent else AmoledPalette.TextSecondary,
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                    fontSize = 12.sp
-                                )
-                            }
-                        }
-                    }
-                }
-
-
-                if (!isDecoyMode) {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(AppLanguage.text(context, "Decoy vault", "خزنة التمويه"), color = AmoledPalette.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text(AppLanguage.text(context, "Enter a secondary passcode in search to open an isolated decoy vault.", "أدخل رمزًا بديلًا في شريط البحث لفتح خزنة تمويه منفصلة ومعزولة."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        Column(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(AmoledPalette.CardElevated)
-                                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp)).padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Icon(Icons.Default.Shield, contentDescription = null, tint = if (isDecoyConfigured) AmoledPalette.Accent else AmoledPalette.TextSecondary, modifier = Modifier.size(20.dp))
-                                Spacer(Modifier.width(9.dp))
-                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Decoy passcode active" else "Not configured", if (isDecoyConfigured) "رمز التمويه مفعّل" else "غير مفعّلة"), color = AmoledPalette.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Hidden automatically when unlocked in decoy mode." else "Create a separate empty space with its own passcode.", if (isDecoyConfigured) "تختفي الإعدادات تلقائيًا عند الدخول برمز التمويه." else "أنشئ مساحة منفصلة برمز مرور خاص بها."), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                                }
-                            }
-                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                Button(
-                                    onClick = onOpenSetupDecoy, shape = RoundedCornerShape(50), modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                                ) {
-                                    Text(AppLanguage.text(context, if (isDecoyConfigured) "Change decoy passcode" else "Set up decoy vault", if (isDecoyConfigured) "تغيير رمز التمويه" else "إعداد خزنة التمويه"), fontSize = 12.sp)
-                                }
-                                if (isDecoyConfigured) {
-                                    OutlinedButton(
-                                        onClick = onOpenDisableDecoy, shape = RoundedCornerShape(50),
-                                        border = BorderStroke(1.dp, AmoledPalette.Danger.copy(alpha = 0.45f)),
-                                        colors = ButtonDefaults.outlinedButtonColors(containerColor = AmoledPalette.DangerMuted, contentColor = AmoledPalette.Danger)
-                                    ) { Text(AppLanguage.text(context, "Disable", "تعطيل"), fontSize = 12.sp) }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        AppLanguage.text(context, "Storage breakdown", "تفاصيل المساحة"),
-                        color = AmoledPalette.TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Column(
-                        modifier = Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(AmoledPalette.CardElevated)
-                            .border(1.dp, AmoledPalette.Border, RoundedCornerShape(14.dp))
-                            .padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(AppLanguage.text(context, "Total vault files", "إجمالي ملفات الخزنة"), color = AmoledPalette.TextSecondary, fontSize = 12.sp)
-                                Text(
-                                    AppLanguage.text(context, "$totalFilesCount file(s)", "$totalFilesCount ملف"),
-                                    color = AmoledPalette.TextMuted,
-                                    fontSize = 11.sp
-                                )
-                            }
-                            Text(formatVaultFileSize(totalMediaBytes), color = AmoledPalette.Accent, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-                        }
-                        Box(
-                            modifier = Modifier.fillMaxWidth().height(8.dp)
-                                .clip(RoundedCornerShape(50))
-                                .background(AmoledPalette.Card)
-                        ) {
-                            if (totalMediaBytes > 0L) {
-                                Row(Modifier.fillMaxSize()) {
-                                    listOf(
-                                        Triple(photosBytes, AmoledPalette.Accent, "Photos"),
-                                        Triple(videosBytes, AmoledPalette.PinAmber, "Videos"),
-                                        Triple(docsBytes, AmoledPalette.Success, "Documents"),
-                                        Triple(trashBytes, AmoledPalette.Danger, "Vault Trash")
-                                    ).filter { it.first > 0L }.forEach { segment ->
-                                        Box(
-                                            modifier = Modifier.weight(
-                                                (segment.first.toFloat() / totalMediaBytes.toFloat()).coerceAtLeast(0.03f)
-                                            ).fillMaxHeight().background(segment.second)
-                                        )
-                                    }
-                                }
-                            }
-                        }
-
-                        listOf(
-                            Triple(AppLanguage.text(context, "Photos", "الصور"), photoCount, photosBytes) to AmoledPalette.Accent,
-                            Triple(AppLanguage.text(context, "Videos", "الفيديوهات"), videoCount, videosBytes) to AmoledPalette.PinAmber,
-                            Triple(AppLanguage.text(context, "Documents", "المستندات"), documentCount, docsBytes) to AmoledPalette.Success,
-                            Triple(AppLanguage.text(context, "Vault Trash", "محذوفات الخزنة"), trashCount, trashBytes) to AmoledPalette.Danger
-                        ).forEach { (entry, color) ->
-                            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                Box(Modifier.size(8.dp).clip(CircleShape).background(color))
-                                Spacer(Modifier.width(8.dp))
-                                Text(entry.first, color = AmoledPalette.TextSecondary, fontSize = 11.sp, modifier = Modifier.weight(1f))
-                                Text(entry.second.toString(), color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                                Spacer(Modifier.width(8.dp))
-                                Text(formatVaultFileSize(entry.third), color = AmoledPalette.TextPrimary, fontSize = 11.sp)
-                            }
-                        }
-
-                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Default.EnhancedEncryption, contentDescription = null, tint = AmoledPalette.TextSecondary, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(7.dp))
-                            Text(
-                                AppLanguage.text(context, "Hidden notes", "الملاحظات المخفية"),
-                                color = AmoledPalette.TextSecondary,
-                                fontSize = 11.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            val notesSummary = if (trashedNotesCount > 0) {
-                                AppLanguage.text(context, "$activeNotesCount active · $trashedNotesCount trash", "$activeNotesCount نشطة · $trashedNotesCount محذوفة")
-                            } else {
-                                AppLanguage.text(context, "$activeNotesCount active", "$activeNotesCount نشطة")
-                            }
-                            Text(notesSummary, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(
-                    AppLanguage.text(context, "Close", "إغلاق"),
-                    color = AmoledPalette.Accent,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
+    VaultSettingsBottomSheet(
+        activity = activity,
+        vaultFiles = vaultFiles,
+        secretNotes = secretNotes,
+        isDecoyMode = isDecoyMode,
+        isDecoyConfigured = isDecoyConfigured,
+        formatFileSize = ::formatVaultFileSize,
+        onOpenSetupDecoy = onOpenSetupDecoy,
+        onOpenDisableDecoy = onOpenDisableDecoy,
+        onDismiss = onDismiss
     )
 }
 
@@ -773,6 +465,9 @@ fun SecretVaultScreen(
     var currentPass by remember { mutableStateOf("") }
     var newPass by remember { mutableStateOf("") }
     var confirmPass by remember { mutableStateOf("") }
+    var currentPassError by remember { mutableStateOf<String?>(null) }
+    var newPassError by remember { mutableStateOf<String?>(null) }
+    var confirmPassError by remember { mutableStateOf<String?>(null) }
     var showPass by remember { mutableStateOf(false) }
     var isUpdatingPasscode by remember { mutableStateOf(false) }
     var isDiagnosticsLoading by remember { mutableStateOf(false) }
@@ -799,40 +494,53 @@ fun SecretVaultScreen(
 
     fun resetChangePasscodeDialog() {
         currentPass = ""; newPass = ""; confirmPass = ""; showPass = false; showChangePasscodeDialog = false
+        currentPassError = null; newPassError = null; confirmPassError = null
     }
     fun submitPasscodeChange() {
         if (isUpdatingPasscode) return
+        currentPassError = null
+        newPassError = null
+        confirmPassError = null
         val cleanCurrent = currentPass.trim()
         val cleanNew = newPass.trim()
-        when {
-            cleanCurrent.isBlank() || cleanNew.isBlank() || confirmPass.isBlank() ->
-                Toast.makeText(context, AppLanguage.text(context, "Please fill in all fields.", "يرجى ملء جميع الحقول."), Toast.LENGTH_SHORT).show()
-            cleanNew != confirmPass.trim() ->
-                Toast.makeText(context, AppLanguage.text(context, "New passcodes do not match.", "رمزا المرور الجديدان غير متطابقين."), Toast.LENGTH_SHORT).show()
-            else -> {
-                isUpdatingPasscode = true
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching { SecurityCrypto.changeActiveSessionPasscode(context, cleanCurrent, cleanNew) }
-                            .getOrDefault(PasscodeUpdateResult.FAILED)
-                    }
-                    isUpdatingPasscode = false
-                    when (result) {
-                        PasscodeUpdateResult.SUCCESS -> {
-                            resetChangePasscodeDialog()
-                            Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                        }
-                        PasscodeUpdateResult.WRONG_CURRENT ->
-                            Toast.makeText(context, AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح."), Toast.LENGTH_LONG).show()
-                        PasscodeUpdateResult.COLLIDES_WITH_OTHER -> {
-                            val message = if (!isDecoyMode) AppLanguage.text(context, "New passcode cannot match the decoy passcode.", "لا يمكن أن يتطابق رمز المرور الجديد مع رمز خزنة التمويه.")
-                                else AppLanguage.text(context, "Please choose a different passcode.", "يرجى اختيار رمز مرور مختلف.")
-                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                        }
-                        PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
-                            Toast.makeText(context, AppLanguage.text(context, "Could not update passcode.", "تعذّر تحديث رمز المرور."), Toast.LENGTH_LONG).show()
-                    }
+        when (validatePasscodeChangeInput(currentPass, newPass, confirmPass)) {
+            PasscodeFormError.EMPTY_CURRENT -> {
+                currentPassError = AppLanguage.text(context, "Please enter the current passcode.", "يرجى إدخال رمز المرور الحالي.")
+                return
+            }
+            PasscodeFormError.EMPTY_NEW -> {
+                newPassError = AppLanguage.text(context, "Please enter a new passcode.", "يرجى إدخال رمز مرور جديد.")
+                return
+            }
+            PasscodeFormError.EMPTY_CONFIRM -> {
+                confirmPassError = AppLanguage.text(context, "Please confirm the new passcode.", "يرجى تأكيد رمز المرور الجديد.")
+                return
+            }
+            PasscodeFormError.MISMATCH -> {
+                confirmPassError = AppLanguage.text(context, "New passcodes do not match.", "رمزا المرور الجديدان غير متطابقين.")
+                return
+            }
+            null -> Unit
+        }
+        isUpdatingPasscode = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { SecurityCrypto.changeActiveSessionPasscode(context, cleanCurrent, cleanNew) }
+                    .getOrDefault(PasscodeUpdateResult.FAILED)
+            }
+            isUpdatingPasscode = false
+            when (result) {
+                PasscodeUpdateResult.SUCCESS -> {
+                    resetChangePasscodeDialog()
+                    Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
                 }
+                PasscodeUpdateResult.WRONG_CURRENT ->
+                    currentPassError = AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح.")
+                PasscodeUpdateResult.COLLIDES_WITH_OTHER ->
+                    newPassError = if (!isDecoyMode) AppLanguage.text(context, "New passcode cannot match the decoy passcode.", "لا يمكن أن يتطابق رمز المرور الجديد مع رمز خزنة التمويه.")
+                    else AppLanguage.text(context, "Please choose a different passcode.", "يرجى اختيار رمز مرور مختلف.")
+                PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
+                    newPassError = AppLanguage.text(context, "Could not update passcode.", "تعذّر تحديث رمز المرور.")
             }
         }
     }
@@ -2008,124 +1716,70 @@ fun SecretVaultScreen(
 
     if (pendingPermanentDeleteFiles.isNotEmpty()) {
         val files = pendingPermanentDeleteFiles
-        AlertDialog(
-            onDismissRequest = { pendingPermanentDeleteFiles = emptyList() },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(if (files.size == 1) AppLanguage.text(context, "Permanently delete '${files.first().originalName}'? This cannot be undone.", "هل تريد حذف '${files.first().originalName}' نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.") else AppLanguage.text(context, "Permanently delete ${files.size} file(s)? This cannot be undone.", "هل تريد حذف ${files.size} ملفًا نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(onClick = {
-                    val targets = pendingPermanentDeleteFiles
-                    pendingPermanentDeleteFiles = emptyList()
-                    scope.launch {
-                        val targetIds = targets.map { it.id }.toSet()
-                        val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.id in targetIds } }
-                        if (saved) {
-                            selectedIds.removeAll(targetIds)
-                            targetIds.forEach { VaultThumbnailCache.evictItem(it) }
-                            val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
-                            if (failures > 0) {
-                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
-                                Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
-                            } else Toast.makeText(context, AppLanguage.text(context, "File(s) permanently deleted.", "تم حذف الملفات نهائيًا."), Toast.LENGTH_SHORT).show()
-                        } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file(s).", "تعذّر حذف الملفات."), Toast.LENGTH_LONG).show()
-                    }
-                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
-                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"),
+            message = if (files.size == 1) AppLanguage.text(context, "Permanently delete '${files.first().originalName}'? This cannot be undone.", "هل تريد حذف '${files.first().originalName}' نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.") else AppLanguage.text(context, "Permanently delete ${files.size} file(s)? This cannot be undone.", "هل تريد حذف ${files.size} ملفًا نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."),
+            confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائي"),
+            highlightText = if (files.size == 1) files.first().originalName else AppLanguage.text(context, "${files.size} file(s)", "${files.size} ملفًا"),
+            onDismiss = { pendingPermanentDeleteFiles = emptyList() },
+            onConfirm = {
+                val targets = pendingPermanentDeleteFiles
+                pendingPermanentDeleteFiles = emptyList()
+                scope.launch {
+                    val targetIds = targets.map { it.id }.toSet()
+                    val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.id in targetIds } }
+                    if (saved) {
+                        selectedIds.removeAll(targetIds)
+                        targetIds.forEach { VaultThumbnailCache.evictItem(it) }
+                        val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
+                        if (failures > 0) {
+                            CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
+                            Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
+                        } else Toast.makeText(context, AppLanguage.text(context, "File(s) permanently deleted.", "تم حذف الملفات نهائيًا."), Toast.LENGTH_SHORT).show()
+                    } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file(s).", "تعذّر حذف الملفات."), Toast.LENGTH_LONG).show()
                 }
-            },
-            dismissButton = { TextButton(onClick = { pendingPermanentDeleteFiles = emptyList() }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+            }
         )
     }
 
     if (pendingPermanentDeleteSecretNote != null) {
-        AlertDialog(
-            onDismissRequest = { pendingPermanentDeleteSecretNote = null },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Delete private note permanently?", "حذف الملاحظة الخاصة نهائيًا؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(AppLanguage.text(context, "This private note will be permanently deleted and cannot be recovered.", "سيتم حذف هذه الملاحظة الخاصة نهائيًا ولن يمكن استعادتها."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(onClick = {
-                    val target = pendingPermanentDeleteSecretNote!!
-                    pendingPermanentDeleteSecretNote = null
-                    scope.launch {
-                        val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.id == target.id } }
-                        if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private note permanently deleted.", "تم حذف الملاحظة الخاصة نهائيًا."), Toast.LENGTH_SHORT).show() }
-                        else Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
-                    }
-                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
-                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Delete private note permanently?", "حذف الملاحظة الخاصة نهائيًا؟"),
+            message = AppLanguage.text(context, "This private note will be permanently deleted and cannot be recovered.", "سيتم حذف هذه الملاحظة الخاصة نهائيًا ولن يمكن استعادتها."),
+            confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائي"),
+            highlightText = pendingPermanentDeleteSecretNote?.title?.takeIf { it.isNotBlank() },
+            onDismiss = { pendingPermanentDeleteSecretNote = null },
+            onConfirm = {
+                val target = pendingPermanentDeleteSecretNote!!
+                pendingPermanentDeleteSecretNote = null
+                scope.launch {
+                    val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.id == target.id } }
+                    if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private note permanently deleted.", "تم حذف الملاحظة الخاصة نهائيًا."), Toast.LENGTH_SHORT).show() }
+                    else Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
                 }
-            },
-            dismissButton = { TextButton(onClick = { pendingPermanentDeleteSecretNote = null }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+            }
         )
     }
 
     if (showChangePasscodeDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!isUpdatingPasscode) resetChangePasscodeDialog() },
-            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Change passcode", "تغيير رمز المرور"), color = AmoledPalette.TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = currentPass, onValueChange = { currentPass = it },
-                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "Current passcode", "رمز المرور الحالي")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                        keyboardActions = KeyboardActions(onNext = { newPassFocus.requestFocus() }),
-                        trailingIcon = {
-                            IconButton(onClick = { showPass = !showPass }) {
-                                Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = AppLanguage.text(context, "Toggle passcode visibility", "إظهار أو إخفاء رمز المرور"),
-                                    tint = AmoledPalette.TextSecondary)
-                            }
-                        },
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = newPass, onValueChange = { newPass = it },
-                        modifier = Modifier.fillMaxWidth().focusRequester(newPassFocus), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "New passcode", "رمز المرور الجديد")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                        keyboardActions = KeyboardActions(onNext = { confirmPassFocus.requestFocus() }),
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = confirmPass, onValueChange = { confirmPass = it },
-                        modifier = Modifier.fillMaxWidth().focusRequester(confirmPassFocus), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "Confirm new passcode", "تأكيد رمز المرور الجديد")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); submitPasscodeChange() }),
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { submitPasscodeChange() },
-                    enabled = !isUpdatingPasscode, shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent, disabledContainerColor = AmoledPalette.AccentMuted, disabledContentColor = AmoledPalette.Accent)
-                ) {
-                    if (isUpdatingPasscode) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    Text(AppLanguage.text(context, "Update", "تحديث"), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { if (!isUpdatingPasscode) resetChangePasscodeDialog() }, enabled = !isUpdatingPasscode) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
-                }
-            }
+        VaultChangePasscodeDialog(
+            context = context,
+            currentPass = currentPass,
+            newPass = newPass,
+            confirmPass = confirmPass,
+            showPass = showPass,
+            isUpdating = isUpdatingPasscode,
+            currentPassError = currentPassError,
+            newPassError = newPassError,
+            confirmPassError = confirmPassError,
+            onCurrentPassChange = { currentPass = it; currentPassError = null },
+            onNewPassChange = { newPass = it; newPassError = null; confirmPassError = null },
+            onConfirmPassChange = { confirmPass = it; confirmPassError = null },
+            onToggleShowPass = { showPass = !showPass },
+            onDismiss = { if (!isUpdatingPasscode) resetChangePasscodeDialog() },
+            onSubmit = { submitPasscodeChange() }
         )
     }
 
@@ -2143,94 +1797,43 @@ fun SecretVaultScreen(
             diagnosticStorageLocation = report.third
             isDiagnosticsLoading = false
         }
-        AlertDialog(
-            onDismissRequest = { showDiagnosticsDialog = false },
-            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Diagnostics", "التشخيص"), color = AmoledPalette.TextPrimary) },
-            text = {
-                when {
-                    isDiagnosticsLoading -> Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = AmoledPalette.Accent, modifier = Modifier.size(24.dp))
-                    }
-                    diagnosticReportText.isNotBlank() -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(diagnosticReportFileName, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        Text(diagnosticStorageLocation, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            SelectionContainer {
-                                Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(12.dp))
-                                    .background(AmoledPalette.CardElevated).border(1.dp, AmoledPalette.Border, RoundedCornerShape(12.dp))
-                                    .verticalScroll(rememberScrollState()).padding(10.dp)) {
-                                    Text(diagnosticReportText, color = AmoledPalette.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                }
-                            }
-                        }
-                    }
-                    else -> Text(AppLanguage.text(context, "No diagnostic reports recorded yet.", "لا توجد تقارير تشخيص مسجّلة بعد."),
-                        color = AmoledPalette.TextSecondary)
+        AmoledDiagnosticsDialog(
+            context = context,
+            isLoading = isDiagnosticsLoading,
+            reportText = diagnosticReportText,
+            reportFileName = diagnosticReportFileName,
+            storageLocation = diagnosticStorageLocation,
+            onCopyReport = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostics", diagnosticReportText))
+                    Toast.makeText(context, AppLanguage.text(context, "Diagnostic report copied.", "تم نسخ تقرير التشخيص."), Toast.LENGTH_SHORT).show()
                 }
             },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!isDiagnosticsLoading && diagnosticReportText.isNotBlank()) {
-                    Button(onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (clipboard != null) {
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostics", diagnosticReportText))
-                            Toast.makeText(context, AppLanguage.text(context, "Diagnostic report copied.", "تم نسخ تقرير التشخيص."), Toast.LENGTH_SHORT).show()
-                        }
-                    }, shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)) {
-                        Text(AppLanguage.text(context, "Copy", "نسخ"), fontWeight = FontWeight.Bold)
-                    }
-                }
-                if (!isDiagnosticsLoading && diagnosticReportText.isNotBlank()) TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) { CrashReportManager.clearReports(context) }; diagnosticReportText = ""; diagnosticReportFileName = ""; Toast.makeText(context, AppLanguage.text(context, "Diagnostic reports cleared.", "تم مسح تقارير التشخيص."), Toast.LENGTH_SHORT).show() } }) { Text(AppLanguage.text(context, "Clear", "مسح"), color = AmoledPalette.Danger) }
-                }
+            onClearReports = {
+                scope.launch { withContext(Dispatchers.IO) { CrashReportManager.clearReports(context) }; diagnosticReportText = ""; diagnosticReportFileName = ""; Toast.makeText(context, AppLanguage.text(context, "Diagnostic reports cleared.", "تم مسح تقارير التشخيص."), Toast.LENGTH_SHORT).show() }
             },
-            dismissButton = {
-                TextButton(onClick = { showDiagnosticsDialog = false }) {
-                    Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.TextSecondary)
-                }
-            }
+            onDismiss = { showDiagnosticsDialog = false }
         )
     }
 
     if (showRenameFolderDialog) {
-        var renamedFolder by remember(folderBeingRenamed) { mutableStateOf(folderBeingRenamed) }
-        AlertDialog(
-            onDismissRequest = { if (!isFolderMutating) showRenameFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), color = AmoledPalette.TextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = renamedFolder,
-                    onValueChange = { renamedFolder = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    singleLine = true,
-                    placeholder = { Text(AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد...")) },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !isFolderMutating,
-                    onClick = {
-                    if (isLoadingVault || hasVaultReadError || isFolderMutating) return@Button
+        AmoledFolderNameDialog(
+            context = context,
+            title = AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"),
+            placeholder = AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد..."),
+            confirmLabel = AppLanguage.text(context, "Rename", "إعادة تسمية"),
+            initialName = folderBeingRenamed,
+            existingFolders = subFolders,
+            currentFolderName = folderBeingRenamed,
+            isMutating = isFolderMutating,
+            onDismiss = { if (!isFolderMutating) showRenameFolderDialog = false },
+            onSubmit = { newName ->
+                if (!isLoadingVault && !hasVaultReadError && !isFolderMutating) {
                     val targetMediaType = currentMediaType
                     val oldFolderName = folderBeingRenamed
-                    val newName = renamedFolder.trim()
                     if (oldFolderName == "General") {
                         Toast.makeText(context, AppLanguage.text(context, "The General folder cannot be renamed.", "لا يمكن إعادة تسمية المجلد العام."), Toast.LENGTH_SHORT).show()
-                    } else if (isReservedGeneralFolderName(newName)) {
-                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
-                    } else if (newName.isBlank() || newName.length > 40 || newName.any { it == '/' || it == '\\' }) {
-                        Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
-                    } else if (newName.equals(oldFolderName, ignoreCase = true)) {
-                        showRenameFolderDialog = false
-                    } else if (subFolders.any { it.equals(newName, ignoreCase = true) }) {
-                        Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
                     } else {
                         val foldersSnapshot = savedSubFolders.toList()
                         val updatedFolders = foldersSnapshot.map { if (it == oldFolderName) newName else it }
@@ -2254,110 +1857,62 @@ fun SecretVaultScreen(
                             }
                         }
                     }
-                },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                ) { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(enabled = !isFolderMutating, onClick = { showRenameFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                }
             }
         )
     }
 
     if (showNewFolderDialog) {
-        var folderName by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { if (!isFolderMutating) showNewFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Create Subfolder / Album", "إنشاء مجلد فرعي / ألبوم"), color = AmoledPalette.TextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = folderName,
-                    onValueChange = { folderName = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    placeholder = { Text(AppLanguage.text(context, "Folder or album name...", "اسم المجلد أو الألبوم...")) },
-                    singleLine = true,
-                    colors = amoledOutlinedTextFieldColors()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !isFolderMutating,
-                    onClick = {
-                    if (isLoadingVault || hasVaultReadError || isFolderMutating) return@Button
+        AmoledFolderNameDialog(
+            context = context,
+            title = AppLanguage.text(context, "Create Subfolder / Album", "إنشاء مجلد فرعي / ألبوم"),
+            placeholder = AppLanguage.text(context, "Folder or album name...", "اسم المجلد أو الألبوم..."),
+            confirmLabel = AppLanguage.text(context, "Create", "إنشاء"),
+            initialName = "",
+            existingFolders = subFolders,
+            currentFolderName = null,
+            isMutating = isFolderMutating,
+            onDismiss = { if (!isFolderMutating) showNewFolderDialog = false },
+            onSubmit = { name ->
+                if (!isLoadingVault && !hasVaultReadError && !isFolderMutating) {
                     val targetMediaType = currentMediaType
-                    val name = folderName.trim()
-                    if (isReservedGeneralFolderName(name)) {
-                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
-                    } else if (name.isNotBlank() && name.length <= 40 && name.none { it == '/' || it == '\\' }) {
-                        if (subFolders.any { it.equals(name, ignoreCase = true) }) {
-                            Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
-                        } else {
-                            val updatedFolders = (savedSubFolders.toList() + name).distinct()
-                            isFolderMutating = true
-                            scope.launch {
-                                try {
-                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
-                                    if (saved) { if (currentTab in 0..2 && currentMediaType == targetMediaType) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }; showNewFolderDialog = false }
-                                    else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
-                                } finally {
-                                    isFolderMutating = false
-                                }
-                            }
+                    val updatedFolders = (savedSubFolders.toList() + name).distinct()
+                    isFolderMutating = true
+                    scope.launch {
+                        try {
+                            val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
+                            if (saved) { if (currentTab in 0..2 && currentMediaType == targetMediaType) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }; showNewFolderDialog = false }
+                            else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
+                        } finally {
+                            isFolderMutating = false
                         }
-                    } else Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
-                },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                ) { Text(AppLanguage.text(context, "Create", "إنشاء"), fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(enabled = !isFolderMutating, onClick = { showNewFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                    }
+                }
             }
         )
     }
 
     if (showMoveFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showMoveFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Move ${selectedIds.size} file(s) to folder", "نقل ${selectedIds.size} ملفًا إلى مجلد"), color = AmoledPalette.TextPrimary) },
-            text = {
-                Column(
-                    modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    subFolders.forEach { targetFolder ->
-                        TextButton(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(AmoledPalette.CardElevated),
-                            onClick = {
-                                val selectedSnapshot = selectedIds.toSet()
-                                scope.launch {
-                                    val saved = saveVaultFilesMutation { latest -> latest.map { if (it.id in selectedSnapshot) it.copy(subFolder = targetFolder, isAlbumCover = false) else it } }
-                                    if (saved) {
-                                        selectedIds.clear()
-                                        currentSubFolder = targetFolder
-                                        Toast.makeText(context, AppLanguage.text(context, "Moved to '${displayFolderName(context, targetFolder)}'", "تم النقل إلى '${displayFolderName(context, targetFolder)}'"), Toast.LENGTH_SHORT).show()
-                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not move files to folder.", "تعذّر نقل الملفات إلى المجلد."), Toast.LENGTH_LONG).show()
-                                }
-                                showMoveFolderDialog = false
-                            }
-                        ) {
-                            Icon(Icons.Default.Folder, contentDescription = null, tint = AmoledPalette.Accent)
-                            Spacer(Modifier.width(8.dp))
-                            Text(displayFolderName(context, targetFolder), color = AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
-                        }
-                    }
+        val moveFolderCounts = remember(vaultFiles, currentMediaType) { computeVaultFolderCounts(vaultFiles, currentMediaType) }
+        AmoledMoveToFolderDialog(
+            context = context,
+            title = AppLanguage.text(context, "Move ${selectedIds.size} file(s) to folder", "نقل ${selectedIds.size} ملفًا إلى مجلد"),
+            subFolders = subFolders,
+            currentFolder = null,
+            folderCounts = moveFolderCounts,
+            folderDisplayName = { displayFolderName(context, it) },
+            onDismiss = { showMoveFolderDialog = false },
+            onSelectFolder = { targetFolder ->
+                val selectedSnapshot = selectedIds.toSet()
+                scope.launch {
+                    val saved = saveVaultFilesMutation { latest -> latest.map { if (it.id in selectedSnapshot) it.copy(subFolder = targetFolder, isAlbumCover = false) else it } }
+                    if (saved) {
+                        selectedIds.clear()
+                        currentSubFolder = targetFolder
+                        Toast.makeText(context, AppLanguage.text(context, "Moved to '${displayFolderName(context, targetFolder)}'", "تم النقل إلى '${displayFolderName(context, targetFolder)}'"), Toast.LENGTH_SHORT).show()
+                    } else Toast.makeText(context, AppLanguage.text(context, "Could not move files to folder.", "تعذّر نقل الملفات إلى المجلد."), Toast.LENGTH_LONG).show()
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showMoveFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                showMoveFolderDialog = false
             }
         )
     }
@@ -2389,50 +1944,40 @@ fun SecretVaultScreen(
         )
     }
     if (showEmptyTrashDialog) {
-        AlertDialog(
-            onDismissRequest = { showEmptyTrashDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(AppLanguage.text(context, "All items in this trash view will be permanently erased.", "سيتم حذف جميع العناصر في سلة المحذوفات هذه نهائيًا."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
-                    onClick = {
-                        if (currentTab == 3 && showSecretTrash) {
-                            scope.launch {
-                                val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.isTrashed } }
-                                if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show() }
-                                else Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
-                            }
-                        } else if (currentTab == 4) {
-                            scope.launch {
-                                var removedTrashedFiles = emptyList<VaultFileItem>()
-                                val saved = saveVaultFilesMutation { latest ->
-                                    removedTrashedFiles = latest.filter { it.isTrashed }
-                                    latest.filterNot { it.isTrashed }
-                                }
-                                if (saved) {
-                                    val removedIds = removedTrashedFiles.map { it.id }.toSet()
-                                    selectedIds.removeAll(removedIds)
-                                    removedIds.forEach { VaultThumbnailCache.evictItem(it) }
-                                    val cleanupFailures = withContext(Dispatchers.IO) { removedTrashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
-                                    if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
-                                    else {
-                                        CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
-                                        Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
-                                    }
-                                } else Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
-                            }
-                        }
-                        showEmptyTrashDialog = false
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"),
+            message = AppLanguage.text(context, "All items in this trash view will be permanently erased.", "سيتم حذف جميع العناصر في سلة المحذوفات هذه نهائيًا."),
+            confirmLabel = AppLanguage.text(context, "Delete All", "حذف الكل"),
+            onDismiss = { showEmptyTrashDialog = false },
+            onConfirm = {
+                if (currentTab == 3 && showSecretTrash) {
+                    scope.launch {
+                        val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.isTrashed } }
+                        if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show() }
+                        else Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
                     }
-                ) { Text(AppLanguage.text(context, "Delete All", "حذف الكل"), color = AmoledPalette.OnAccent, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEmptyTrashDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                } else if (currentTab == 4) {
+                    scope.launch {
+                        var removedTrashedFiles = emptyList<VaultFileItem>()
+                        val saved = saveVaultFilesMutation { latest ->
+                            removedTrashedFiles = latest.filter { it.isTrashed }
+                            latest.filterNot { it.isTrashed }
+                        }
+                        if (saved) {
+                            val removedIds = removedTrashedFiles.map { it.id }.toSet()
+                            selectedIds.removeAll(removedIds)
+                            removedIds.forEach { VaultThumbnailCache.evictItem(it) }
+                            val cleanupFailures = withContext(Dispatchers.IO) { removedTrashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
+                            if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
+                            else {
+                                CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
+                                Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
+                            }
+                        } else Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
+                    }
+                }
+                showEmptyTrashDialog = false
             }
         )
     }
@@ -2857,191 +2402,18 @@ private object VaultThumbnailCache {
 
 @Composable
 private fun SetDecoyPasscodeDialog(isUpdatingExisting: Boolean, onDismiss: () -> Unit, onSaved: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val focusManager = LocalFocusManager.current
-    val decoyFocus = remember { FocusRequester() }
-    val confirmFocus = remember { FocusRequester() }
-    var primary by remember { mutableStateOf("") }
-    var decoy by remember { mutableStateOf("") }
-    var confirm by remember { mutableStateOf("") }
-    var showPrimary by remember { mutableStateOf(false) }
-    var showDecoy by remember { mutableStateOf(false) }
-    var showConfirm by remember { mutableStateOf(false) }
-    var saving by remember { mutableStateOf(false) }
-
-    fun dismissAndClear() {
-        if (saving) return
-        primary = ""; decoy = ""; confirm = ""
-        showPrimary = false; showDecoy = false; showConfirm = false
-        onDismiss()
-    }
-    AlertDialog(
-        onDismissRequest = { dismissAndClear() },
-        shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, if (isUpdatingExisting) "Change decoy passcode" else "Set up decoy vault", if (isUpdatingExisting) "تغيير رمز التمويه" else "إعداد خزنة التمويه"), color = AmoledPalette.TextPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = primary, onValueChange = { primary = it }, modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp), singleLine = true,
-                    label = { Text(AppLanguage.text(context, "Primary passcode", "رمز المرور الرئيسي")) },
-                    visualTransformation = if (showPrimary) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { decoyFocus.requestFocus() }),
-                    trailingIcon = { IconButton(onClick = { showPrimary = !showPrimary }) { Icon(if (showPrimary) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-                OutlinedTextField(
-                    value = decoy, onValueChange = { decoy = it }, modifier = Modifier.fillMaxWidth().focusRequester(decoyFocus),
-                    shape = RoundedCornerShape(14.dp), singleLine = true,
-                    label = { Text(AppLanguage.text(context, "Decoy passcode", "رمز خزنة التمويه")) },
-                    visualTransformation = if (showDecoy) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { confirmFocus.requestFocus() }),
-                    trailingIcon = { IconButton(onClick = { showDecoy = !showDecoy }) { Icon(if (showDecoy) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-                OutlinedTextField(
-                    value = confirm, onValueChange = { confirm = it }, modifier = Modifier.fillMaxWidth().focusRequester(confirmFocus),
-                    shape = RoundedCornerShape(14.dp), singleLine = true,
-                    label = { Text(AppLanguage.text(context, "Confirm decoy passcode", "تأكيد رمز التمويه")) },
-                    visualTransformation = if (showConfirm) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                    trailingIcon = { IconButton(onClick = { showConfirm = !showConfirm }) { Icon(if (showConfirm) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cleanPrimary = primary.trim()
-                    val cleanDecoy = decoy.trim()
-                    when {
-                        cleanPrimary.isBlank() || cleanDecoy.isBlank() || confirm.isBlank() ->
-                            Toast.makeText(context, AppLanguage.text(context, "Please fill in all fields.", "يرجى ملء جميع الحقول."), Toast.LENGTH_SHORT).show()
-                        cleanDecoy != confirm.trim() ->
-                            Toast.makeText(context, AppLanguage.text(context, "Decoy passcodes do not match.", "رمزا التمويه غير متطابقين."), Toast.LENGTH_SHORT).show()
-                        else -> {
-                            saving = true
-                            scope.launch {
-                                val result = withContext(Dispatchers.IO) {
-                                    runCatching { SecurityCrypto.setOrUpdateDecoyPasscode(context, cleanPrimary, cleanDecoy) }.getOrDefault(PasscodeUpdateResult.FAILED)
-                                }
-                                saving = false
-                                when (result) {
-                                    PasscodeUpdateResult.SUCCESS -> {
-                                        Toast.makeText(context, AppLanguage.text(context, "Decoy passcode saved ✅", "تم حفظ رمز التمويه بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                                        primary = ""; decoy = ""; confirm = ""
-                                        onSaved()
-                                    }
-                                    PasscodeUpdateResult.WRONG_CURRENT ->
-                                        Toast.makeText(context, AppLanguage.text(context, "Primary passcode is incorrect.", "رمز المرور الرئيسي غير صحيح."), Toast.LENGTH_LONG).show()
-                                    PasscodeUpdateResult.COLLIDES_WITH_OTHER ->
-                                        Toast.makeText(context, AppLanguage.text(context, "Decoy passcode must differ from the primary passcode.", "يجب أن يختلف رمز التمويه عن رمز المرور الرئيسي."), Toast.LENGTH_LONG).show()
-                                    PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
-                                        Toast.makeText(context, AppLanguage.text(context, "Could not save decoy passcode.", "تعذّر حفظ رمز التمويه."), Toast.LENGTH_LONG).show()
-                                }
-                            }
-                        }
-                    }
-                },
-                enabled = !saving, shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent, disabledContainerColor = AmoledPalette.AccentMuted, disabledContentColor = AmoledPalette.Accent)
-            ) {
-                if (saving) { CircularProgressIndicator(Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
-                Text(AppLanguage.text(context, "Save", "حفظ"), fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = { TextButton(onClick = { dismissAndClear() }, enabled = !saving) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+    VaultSetDecoyPasscodeDialog(
+        isUpdatingExisting = isUpdatingExisting,
+        onDismiss = onDismiss,
+        onSaved = onSaved
     )
 }
 
 @Composable
 private fun DisableDecoyVaultDialog(onDismiss: () -> Unit, onDisabled: () -> Unit) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val focusManager = LocalFocusManager.current
-    var primary by remember { mutableStateOf("") }
-    var showPass by remember { mutableStateOf(false) }
-    var wipeDecoyData by remember { mutableStateOf(false) }
-    var disabling by remember { mutableStateOf(false) }
-
-    fun dismissAndClear() {
-        if (disabling) return
-        primary = ""; showPass = false; wipeDecoyData = false
-        onDismiss()
-    }
-    AlertDialog(
-        onDismissRequest = { dismissAndClear() },
-        shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-        title = { Text(AppLanguage.text(context, "Disable decoy vault", "تعطيل خزنة التمويه"), color = AmoledPalette.TextPrimary) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(
-                    value = primary, onValueChange = { primary = it }, modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp), singleLine = true,
-                    label = { Text(AppLanguage.text(context, "Primary passcode", "رمز المرور الرئيسي")) },
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus() }),
-                    trailingIcon = { IconButton(onClick = { showPass = !showPass }) { Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility, contentDescription = null, tint = AmoledPalette.TextSecondary) } },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-                Row(
-                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).clickable(enabled = !disabling) { wipeDecoyData = !wipeDecoyData }.padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Checkbox(
-                        checked = wipeDecoyData, onCheckedChange = { wipeDecoyData = it }, enabled = !disabling,
-                        colors = CheckboxDefaults.colors(checkedColor = AmoledPalette.Danger, checkmarkColor = AmoledPalette.OnAccent, uncheckedColor = AmoledPalette.TextSecondary)
-                    )
-                    Text(AppLanguage.text(context, "Also permanently erase all files and notes in the decoy vault", "مسح جميع الملفات والملاحظات المحفوظة في خزنة التمويه نهائيًا أيضًا"), color = AmoledPalette.TextSecondary, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                }
-            }
-        },
-        confirmButton = {
-            Button(
-                onClick = {
-                    val cleanPrimary = primary.trim()
-                    if (cleanPrimary.isBlank()) {
-                        Toast.makeText(context, AppLanguage.text(context, "Please enter the primary passcode.", "يرجى إدخال رمز المرور الرئيسي."), Toast.LENGTH_SHORT).show()
-                    } else {
-                        disabling = true
-                        scope.launch {
-                            val result = withContext(Dispatchers.IO) {
-                                runCatching { SecurityCrypto.disableDecoyVault(context, cleanPrimary, wipeDecoyData) }.getOrDefault(PasscodeUpdateResult.FAILED)
-                            }
-                            disabling = false
-                            when (result) {
-                                PasscodeUpdateResult.SUCCESS -> {
-                                    Toast.makeText(context, if (wipeDecoyData) AppLanguage.text(context, "Decoy vault disabled and erased ✅", "تم تعطيل خزنة التمويه ومسح بياناتها ✅") else AppLanguage.text(context, "Decoy passcode disabled ✅", "تم تعطيل رمز التمويه ✅"), Toast.LENGTH_SHORT).show()
-                                    primary = ""
-                                    onDisabled()
-                                }
-                                PasscodeUpdateResult.WRONG_CURRENT ->
-                                    Toast.makeText(context, AppLanguage.text(context, "Primary passcode is incorrect.", "رمز المرور الرئيسي غير صحيح."), Toast.LENGTH_LONG).show()
-                                else ->
-                                    Toast.makeText(context, AppLanguage.text(context, "Unable to disable decoy vault right now.", "تعذّر تعطيل خزنة التمويه الآن."), Toast.LENGTH_LONG).show()
-                            }
-                        }
-                    }
-                },
-                enabled = !disabling, shape = RoundedCornerShape(50),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (wipeDecoyData) AmoledPalette.Danger else AmoledPalette.Accent,
-                    contentColor = AmoledPalette.OnAccent,
-                    disabledContainerColor = AmoledPalette.AccentMuted,
-                    disabledContentColor = AmoledPalette.Accent
-                )
-            ) {
-                if (disabling) { CircularProgressIndicator(Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp); Spacer(Modifier.width(8.dp)) }
-                Text(AppLanguage.text(context, "Disable", "تعطيل"), fontWeight = FontWeight.Bold)
-            }
-        },
-        dismissButton = { TextButton(onClick = { dismissAndClear() }, enabled = !disabling) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+    VaultDisableDecoyVaultDialog(
+        onDismiss = onDismiss,
+        onDisabled = onDisabled
     )
 }
 
