@@ -623,10 +623,56 @@ fun StealthNotesApp(
         }
         val isArabic = selectedLanguage == AppLanguage.ARABIC
         val nowMs = remember(displayedNotes, showTrashBin, selectedLanguage) { System.currentTimeMillis() }
-        val pinnedNotes = displayedNotes.filter { it.isPinned }
-        val otherNotes = displayedNotes.filterNot { it.isPinned }
-        val showPinnedSections = !showTrashBin &&
-            displayedNotes.any { it.isPinned } && displayedNotes.any { !it.isPinned }
+        val notesById = remember(displayedNotes) { displayedNotes.associateBy { it.id } }
+        val cardModels = remember(displayedNotes, showTrashBin, isArabic, nowMs) {
+            displayedNotes.map { note ->
+                val daysLeft = if (showTrashBin) computeTrashDaysRemaining(note.trashedAt, nowMs) else 0L
+                PublicNoteCardModel(
+                    id = note.id,
+                    title = note.title,
+                    isTitleBlank = note.title.isBlank(),
+                    preview = note.plainTextPreview,
+                    formattedTimestamp = formatRelativeNoteTimestamp(note.updatedAt, nowMs, isArabic),
+                    isPinned = note.isPinned,
+                    inTrash = showTrashBin,
+                    isRtl = isNoteRtl(note.textDirection),
+                    hasDrawing = hasNoteDrawing(note.drawingPathsJson),
+                    daysLeft = daysLeft,
+                    isTrashUrgent = showTrashBin && isTrashUrgent(daysLeft)
+                )
+            }
+        }
+        val pinnedCardModels: List<PublicNoteCardModel>
+        val otherCardModels: List<PublicNoteCardModel>
+        val showPinnedSections: Boolean
+        remember(cardModels, showTrashBin) {
+            val partitioned = cardModels.partition { it.isPinned }
+            Triple(
+                partitioned.first,
+                partitioned.second,
+                !showTrashBin && partitioned.first.isNotEmpty() && partitioned.second.isNotEmpty()
+            )
+        }.also { sections ->
+            pinnedCardModels = sections.first
+            otherCardModels = sections.second
+            showPinnedSections = sections.third
+        }
+        val pinnedLabel = remember(selectedLanguage) { AppLanguage.text(context, "Pinned", "مثبّتة") }
+        val untitledLabel = remember(selectedLanguage) { AppLanguage.text(context, "Untitled note", "ملاحظة بدون عنوان") }
+        val restoreLabel = remember(selectedLanguage) { AppLanguage.text(context, "Restore", "استعادة") }
+        val deleteForeverLabel = remember(selectedLanguage) { AppLanguage.text(context, "Delete forever", "حذف نهائي") }
+        val onCardClick: (String) -> Unit = remember(showTrashBin, notesById) {
+            { noteId -> if (!showTrashBin) notesById[noteId]?.let { activeNoteForEdit = it } }
+        }
+        val onCardLongClick: (String) -> Unit = remember(notesById) {
+            { noteId -> notesById[noteId]?.let { actionSheetNote = it } }
+        }
+        val onCardRestore: (String) -> Unit = remember(notesById) {
+            { noteId -> notesById[noteId]?.let { restorePublicNote(it) } }
+        }
+        val onCardDeleteForever: (String) -> Unit = remember(notesById) {
+            { noteId -> notePendingPermanentDelete = notesById[noteId] }
+        }
 
         Scaffold(
             snackbarHost = {
@@ -659,7 +705,7 @@ fun StealthNotesApp(
                 PublicNotesTopBar(
                     context = context,
                     showTrashBin = showTrashBin,
-                    isScrolled = isScrolled,
+                    isScrolledProvider = { isScrolled },
                     isGridMode = useGridLayout,
                     activeNotesCount = activeNotesCount,
                     trashedNotesCount = trashedNotesCount,
@@ -835,63 +881,83 @@ fun StealthNotesApp(
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             if (showPinnedSections) {
-                                item(key = "section_pinned", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "section_pinned",
+                                    span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
                                     PublicNotesSectionHeader(
-                                        AppLanguage.text(context, "Pinned", "مثبّتة"),
+                                        pinnedLabel,
                                         isPinnedSection = true
                                     )
                                 }
-                                items(pinnedNotes, key = { it.id }) { note ->
+                                items(
+                                    pinnedCardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
                                     PublicNoteCard(
-                                        context = context,
-                                        note = note,
-                                        inTrash = false,
+                                        model = model,
                                         isGridMode = useGridLayout,
                                         isArabic = isArabic,
-                                        nowMs = nowMs,
-                                        onClick = { activeNoteForEdit = note },
-                                        onLongClick = { actionSheetNote = note },
-                                        onRestoreClick = { restorePublicNote(note) },
-                                        onDeleteForeverClick = { notePendingPermanentDelete = note },
-                                        modifier = Modifier.animateItemPlacement()
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
                                     )
                                 }
-                                item(key = "section_others", span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) }) {
+                                item(
+                                    key = "section_others",
+                                    span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
                                     PublicNotesSectionHeader(
                                         AppLanguage.text(context, "Others", "أخرى"),
                                         isPinnedSection = false,
                                         modifier = Modifier.padding(top = 6.dp)
                                     )
                                 }
-                                items(otherNotes, key = { it.id }) { note ->
+                                items(
+                                    otherCardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
                                     PublicNoteCard(
-                                        context = context,
-                                        note = note,
-                                        inTrash = false,
+                                        model = model,
                                         isGridMode = useGridLayout,
                                         isArabic = isArabic,
-                                        nowMs = nowMs,
-                                        onClick = { activeNoteForEdit = note },
-                                        onLongClick = { actionSheetNote = note },
-                                        onRestoreClick = { restorePublicNote(note) },
-                                        onDeleteForeverClick = { notePendingPermanentDelete = note },
-                                        modifier = Modifier.animateItemPlacement()
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
                                     )
                                 }
                             } else {
-                                items(displayedNotes, key = { it.id }) { note ->
+                                items(
+                                    cardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
                                     PublicNoteCard(
-                                        context = context,
-                                        note = note,
-                                        inTrash = showTrashBin,
+                                        model = model,
                                         isGridMode = useGridLayout,
                                         isArabic = isArabic,
-                                        nowMs = nowMs,
-                                        onClick = { if (!showTrashBin) activeNoteForEdit = note },
-                                        onLongClick = { actionSheetNote = note },
-                                        onRestoreClick = { restorePublicNote(note) },
-                                        onDeleteForeverClick = { notePendingPermanentDelete = note },
-                                        modifier = Modifier.animateItemPlacement()
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
                                     )
                                 }
                             }
