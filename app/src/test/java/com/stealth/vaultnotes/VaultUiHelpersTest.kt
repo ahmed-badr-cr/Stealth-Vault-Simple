@@ -131,6 +131,40 @@ class VaultUiHelpersTest {
         assertEquals("الحجم", vaultSortLabel(SortOption.SIZE_DESC, isArabic = true))
     }
 
+    @Test
+    fun vaultGridPrefKeyForTab_returnsDistinctPrimaryKeysForKnownTabs() {
+        assertEquals(
+            listOf(
+                "grid_view_photos",
+                "grid_view_videos",
+                "grid_view_docs",
+                "grid_view_notes",
+                "grid_view_trash"
+            ),
+            (0..4).map { vaultGridPrefKeyForTab(isDecoyMode = false, tab = it) }
+        )
+    }
+
+    @Test
+    fun vaultGridPrefKeyForTab_returnsDistinctDecoyKeysForKnownTabs() {
+        assertEquals(
+            listOf(
+                "decoy_grid_view_photos",
+                "decoy_grid_view_videos",
+                "decoy_grid_view_docs",
+                "decoy_grid_view_notes",
+                "decoy_grid_view_trash"
+            ),
+            (0..4).map { vaultGridPrefKeyForTab(isDecoyMode = true, tab = it) }
+        )
+    }
+
+    @Test
+    fun vaultGridPrefKeyForTab_usesTabIndexForUnknownTabs() {
+        assertEquals("grid_view_tab_5", vaultGridPrefKeyForTab(isDecoyMode = false, tab = 5))
+        assertEquals("decoy_grid_view_tab_9", vaultGridPrefKeyForTab(isDecoyMode = true, tab = 9))
+    }
+
     private fun vaultFile(
         id: String,
         mediaType: VaultMediaType,
