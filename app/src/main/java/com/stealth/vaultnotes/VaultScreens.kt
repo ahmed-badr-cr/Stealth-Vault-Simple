@@ -3098,10 +3098,20 @@ fun InAppPdfViewer(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-
     var isDecrypting by remember(item.id) { mutableStateOf(true) }
     var isOpeningDocument by remember(item.id) { mutableStateOf(true) }
     var decryptedFile by remember(item.id) { mutableStateOf<File?>(null) }
+    var retryToken by remember(item.id) { mutableIntStateOf(0) }
+    var isPdfNightMode by remember(item.id) { mutableStateOf(false) }
+    var isTextControlsExpanded by remember(item.id) { mutableStateOf(false) }
+    var textFontSizeSp by remember(item.id) { mutableIntStateOf(PDF_TEXT_FONT_DEFAULT_SP) }
+    var isTextMonospace by remember(item.id) { mutableStateOf(false) }
+    var showGoToPageDialog by remember(item.id) { mutableStateOf(false) }
+    val pdfScaleAnim = remember(item.id) { Animatable(1f) }
+    val pdfOffsetXAnim = remember(item.id) { Animatable(0f) }
+    val pdfOffsetYAnim = remember(item.id) { Animatable(0f) }
+    val pdfScale = pdfScaleAnim.value
+    val pdfOffset = Offset(pdfOffsetXAnim.value, pdfOffsetYAnim.value)
     val renderMutex = remember(item.id) { Mutex() }
     var pdfHandle by remember(item.id) { mutableStateOf<PdfDocumentHandle?>(null) }
     var isClosing by remember(item.id) { mutableStateOf(false) }
@@ -3118,19 +3128,28 @@ fun InAppPdfViewer(
                 (value.byteCount / 1024).coerceAtLeast(1)
         }
     }
+    val isTextDocument = item.mimeType.startsWith("text/") || item.originalName.endsWith(".txt", ignoreCase = true)
 
-    LaunchedEffect(item.id) {
+    fun animatePdfTransform(targetScale: Float, targetX: Float, targetY: Float) {
+        scope.launch {
+            val spec = spring<Float>(stiffness = Spring.StiffnessMediumLow)
+            launch { pdfScaleAnim.animateTo(targetScale, spec) }
+            launch { pdfOffsetXAnim.animateTo(targetX, spec) }
+            launch { pdfOffsetYAnim.animateTo(targetY, spec) }
+        }
+    }
+
+    LaunchedEffect(item.id, retryToken) {
         isDecrypting = true
         decryptedFile = decryptViewerPreview(context, item)
         isDecrypting = false
     }
 
-    val isTextDocument = item.mimeType.startsWith("text/") || item.originalName.endsWith(".txt", ignoreCase = true)
-
-    LaunchedEffect(item.id, decryptedFile, isTextDocument) {
+    LaunchedEffect(item.id, decryptedFile, isTextDocument, retryToken) {
         val previousHandle = pdfHandle
         pdfHandle = null
         if (previousHandle != null) previousHandle.closeLocked(renderMutex)
+        pageCache.evictAll()
         if (!isTextDocument && decryptedFile != null && decryptedFile!!.exists()) {
             isOpeningDocument = true
             var createdHandle: PdfDocumentHandle? = null
@@ -3167,30 +3186,50 @@ fun InAppPdfViewer(
         }
     }
 
-    val textLoadState by produceState<Pair<String?, Boolean>>(initialValue = null to false, key1 = decryptedFile, key2 = isTextDocument) {
+    val textLoadState by produceState<Triple<String?, Boolean, Boolean>>(
+        initialValue = Triple(null, false, false),
+        key1 = decryptedFile,
+        key2 = isTextDocument,
+        key3 = retryToken
+    ) {
         if (isTextDocument && decryptedFile != null) {
-            value = null to false
-            val loaded = withContext(Dispatchers.IO) {
+            value = Triple(null, false, false)
+            val result = withContext(Dispatchers.IO) {
                 try {
-                    readTextPrefix(decryptedFile!!, 2_000_000)
-                } catch (_: Exception) { null }
+                    val raw = readTextPrefix(decryptedFile!!, PDF_TEXT_PREVIEW_MAX_CHARS + 1)
+                    val truncated = raw.length > PDF_TEXT_PREVIEW_MAX_CHARS
+                    val trimmed = if (truncated) raw.take(PDF_TEXT_PREVIEW_MAX_CHARS) else raw
+                    trimmed to truncated
+                } catch (_: Exception) { null to false }
             }
-            value = loaded to true
+            value = Triple(result.first, result.second, true)
         } else {
-            value = null to true
+            value = Triple(null, false, true)
         }
     }
     val textContent = textLoadState.first
-    val isTextLoaded = textLoadState.second
+    val isTextTruncated = textLoadState.second
+    val isTextLoaded = textLoadState.third
 
     val pageCount = pdfHandle?.pageCount ?: 0
     val listState = rememberLazyListState()
     val currentPageIndex by remember(listState) {
         derivedStateOf { listState.firstVisibleItemIndex }
     }
-    var pdfScale by remember(item.id) { mutableFloatStateOf(1f) }
-    var pdfOffset by remember(item.id) { mutableStateOf(Offset.Zero) }
     var pdfContainerSize by remember(item.id) { mutableStateOf(IntSize.Zero) }
+
+    val isArabic = AppLanguage.getLanguage(context) == AppLanguage.ARABIC
+    val subtitleText = formatDocumentHeaderSubtitle(
+        isTextDocument = isTextDocument,
+        pageCount = pageCount,
+        formattedSize = formatVaultFileSize(item.sizeBytes),
+        isArabic = isArabic
+    )
+    val trashedDaysLeft = item.takeIf { it.isTrashed }?.let { daysRemainingInTrash(it.trashedAt) }
+    val trashBadgeText = trashedDaysLeft?.let { AppLanguage.text(context, "Trash • ${it}d", "المحذوفات • $it ي") }
+    val isTrashUrgent = trashedDaysLeft?.let { isVaultTrashUrgent(it) } == true
+    val isReadyPdf = !isDecrypting && !isOpeningDocument && !isTextDocument && decryptedFile != null && pageCount > 0
+    val isReadyText = !isDecrypting && isTextDocument && isTextLoaded && textContent != null
 
     LaunchedEffect(item.id, currentPageIndex, isTextDocument, pdfHandle) {
         CrashReportManager.setViewerState(
@@ -3254,66 +3293,88 @@ fun InAppPdfViewer(
     }
 
     Column(Modifier.fillMaxSize().background(AmoledPalette.Canvas)) {
-        Row(
-            Modifier.fillMaxWidth().background(AmoledPalette.Chrome).statusBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Text(
-                item.originalName,
-                color = AmoledPalette.TextPrimary,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Spacer(Modifier.width(8.dp))
-
-            Box {
-                AmoledCircleIconButton(onClick = { showPdfActions = true }, enabled = !isClosing, size = 38.dp) {
-                    Icon(Icons.Default.MoreVert, AppLanguage.text(context, "More actions", "المزيد من الإجراءات"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
-                }
-                DropdownMenu(expanded = showPdfActions, onDismissRequest = { showPdfActions = false }, modifier = Modifier.background(AmoledPalette.Card)) {
-                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
-                        leadingIcon = { Icon(Icons.Default.Info, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; showFileInfo = true })
-                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), color = AmoledPalette.TextPrimary) },
-                        leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; showPdfRename = true })
-                    if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
-                        leadingIcon = { Icon(Icons.Default.DriveFileMove, null, tint = AmoledPalette.PinAmber) }, onClick = { showPdfActions = false; showMoveToFolder = true })
-                    DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), color = AmoledPalette.TextPrimary) },
-                        leadingIcon = { Icon(Icons.Default.Unarchive, null, tint = AmoledPalette.Accent) },
-                        onClick = { showPdfActions = false; exitPdfViewer { onClose(); onRestoreItemToDevice(item) } })
-                    HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                    if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
-                        leadingIcon = { Icon(Icons.Default.Delete, null, tint = AmoledPalette.Danger) },
-                        onClick = { showPdfActions = false; exitPdfViewer { onClose(); onMoveItemToTrash(item) } })
-                    if (item.isTrashed) {
-                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.Restore, null, tint = AmoledPalette.Accent) }, onClick = { showPdfActions = false; onRestoreItemFromTrash(item) })
-                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) },
-                            leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = AmoledPalette.Danger) }, onClick = { showPdfActions = false; showPermanentDeleteConfirm = true })
+        VaultDocumentViewerTopBar(
+            context = context,
+            item = item,
+            subtitleText = subtitleText,
+            trashBadgeText = trashBadgeText,
+            isTrashUrgent = isTrashUrgent,
+            isClosing = isClosing,
+            isTextDocument = isTextDocument,
+            showPdfNightToggle = isReadyPdf,
+            isPdfNightMode = isPdfNightMode,
+            showTextControlsToggle = isReadyText,
+            isTextControlsExpanded = isTextControlsExpanded,
+            showActionsMenu = showPdfActions,
+            onClose = { exitPdfViewer() },
+            onTogglePdfNightMode = { isPdfNightMode = !isPdfNightMode },
+            onToggleTextControls = { isTextControlsExpanded = !isTextControlsExpanded },
+            onActionsMenuChange = { showPdfActions = it },
+            onOpenInfo = { showFileInfo = true },
+            onOpenRename = { showPdfRename = true },
+            onOpenMoveFolder = { showMoveToFolder = true },
+            onRestoreToDevice = { exitPdfViewer { onClose(); onRestoreItemToDevice(item) } },
+            onMoveToTrash = { exitPdfViewer { onClose(); onMoveItemToTrash(item) } },
+            onRestoreFromTrash = { onRestoreItemFromTrash(item) },
+            onPermanentDelete = { showPermanentDeleteConfirm = true }
+        )
+        if (isReadyText) {
+            VaultTextReaderControlsBar(
+                context = context,
+                visible = isReadyText && isTextControlsExpanded,
+                fontSizeSp = textFontSizeSp,
+                isMonospace = isTextMonospace,
+                canCopySafely = canSafelyCopyTextDocument(textContent.orEmpty()),
+                onDecreaseFont = { textFontSizeSp = stepTextReaderFontSize(textFontSizeSp, -1) },
+                onIncreaseFont = { textFontSizeSp = stepTextReaderFontSize(textFontSizeSp, +1) },
+                onToggleMonospace = { isTextMonospace = !isTextMonospace },
+                onCopyText = {
+                    val text = textContent.orEmpty()
+                    if (canSafelyCopyTextDocument(text)) {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        if (clipboard != null) {
+                            clipboard.setPrimaryClip(ClipData.newPlainText(item.originalName, text))
+                            Toast.makeText(context, AppLanguage.text(context, "Text copied to clipboard.", "تم نسخ النص إلى الحافظة."), Toast.LENGTH_SHORT).show()
+                        }
+                    } else if (text.isNotEmpty()) {
+                        Toast.makeText(context, AppLanguage.text(context, "File is too large to copy safely. Restore to device instead.", "الملف كبير جدًا للنسخ الآمن. استعده إلى الجهاز بدلًا من ذلك."), Toast.LENGTH_LONG).show()
                     }
                 }
-            }
-            AmoledCircleIconButton(onClick = { exitPdfViewer() }, enabled = !isClosing, size = 38.dp) {
-                Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
-            }
+            )
         }
-        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
         when {
-            isDecrypting || (decryptedFile != null && ((isTextDocument && !isTextLoaded) || (!isTextDocument && isOpeningDocument))) -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                CircularProgressIndicator(color = AmoledPalette.Accent)
+            isDecrypting || (decryptedFile != null && ((isTextDocument && !isTextLoaded) || (!isTextDocument && isOpeningDocument))) -> {
+                val caption = when {
+                    isDecrypting -> AppLanguage.text(context, "Decrypting document...", "جارٍ فك تشفير المستند...")
+                    isTextDocument -> AppLanguage.text(context, "Loading text...", "جارٍ تحميل النص...")
+                    else -> AppLanguage.text(context, "Opening PDF...", "جارٍ فتح ملف PDF...")
+                }
+                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    VaultMediaViewerLoadingOverlay(caption = caption)
+                }
             }
-            decryptedFile == null -> Text(AppLanguage.text(context, "Unable to open this document.", "تعذّر فتح هذا المستند."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
-            isTextDocument && textContent != null -> SelectionContainer {
-                Text(
-                    textContent,
-                    color = AmoledPalette.TextPrimary,
-                    modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(16.dp)
-                )
-            }
-            isTextDocument -> Text(AppLanguage.text(context, "Unable to read this text document.", "تعذّرت قراءة هذا المستند النصي."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
+            decryptedFile == null -> VaultDocumentErrorCard(
+                context = context,
+                title = AppLanguage.text(context, "Unable to open document", "تعذّر فتح المستند"),
+                message = AppLanguage.text(context, "Unable to open this document.", "تعذّر فتح هذا المستند."),
+                onRetry = { retryToken++ },
+                onRestoreToDevice = { exitPdfViewer { onClose(); onRestoreItemToDevice(item) } }
+            )
+            isTextDocument && textContent != null -> VaultTextDocumentCanvas(
+                context = context,
+                textContent = textContent,
+                isTruncated = isTextTruncated,
+                fontSizeSp = textFontSizeSp,
+                isMonospace = isTextMonospace,
+                modifier = Modifier.fillMaxSize()
+            )
+            isTextDocument -> VaultDocumentErrorCard(
+                context = context,
+                title = AppLanguage.text(context, "Unable to read text", "تعذّرت قراءة النص"),
+                message = AppLanguage.text(context, "Unable to read this text document.", "تعذّرت قراءة هذا المستند النصي."),
+                onRetry = { retryToken++ },
+                onRestoreToDevice = { exitPdfViewer { onClose(); onRestoreItemToDevice(item) } }
+            )
             pageCount > 0 -> {
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                 Box(
@@ -3321,43 +3382,60 @@ fun InAppPdfViewer(
                         .onSizeChanged { pdfContainerSize = it }
                         .clipToBounds()
                         .pointerInput(item.id) {
-                            detectTapGestures(onDoubleTap = {
-                                if (pdfScale > 1.01f) {
-                                    pdfScale = 1f
-                                    pdfOffset = Offset.Zero
-                                } else {
-                                    pdfScale = 2.2f
-                                }
+                            detectTapGestures(onDoubleTap = { tapOffset ->
+                                val (targetScale, targetX, targetY) = computePdfFocalDoubleTapZoom(
+                                    tapX = tapOffset.x,
+                                    tapY = tapOffset.y,
+                                    containerWidth = pdfContainerSize.width.toFloat(),
+                                    containerHeight = pdfContainerSize.height.toFloat(),
+                                    currentScale = pdfScaleAnim.value
+                                )
+                                animatePdfTransform(targetScale, targetX, targetY)
                             })
                         }
                         .pointerInput(item.id) {
                             awaitEachGesture {
                                 awaitFirstDown(requireUnconsumed = false)
+                                var gestureScale = pdfScaleAnim.value
+                                var gestureX = pdfOffsetXAnim.value
+                                var gestureY = pdfOffsetYAnim.value
                                 do {
                                     val event = awaitPointerEvent()
                                     val zoomChange = event.calculateZoom()
                                     val panChange = event.calculatePan()
                                     val isMultiTouch = event.changes.size > 1
                                     var consumedByPanOrZoom = false
-                                    if (isMultiTouch || pdfScale > 1.01f) {
-                                        val prevOffset = pdfOffset
-                                        val newScale = (pdfScale * zoomChange).coerceIn(1f, 4f)
+                                    if (isMultiTouch || gestureScale > 1.01f) {
+                                        val prevX = gestureX
+                                        val prevY = gestureY
+                                        val newScale = (gestureScale * zoomChange).coerceIn(1f, 4f)
                                         if (newScale <= 1.01f) {
-                                            pdfScale = 1f
-                                            pdfOffset = Offset.Zero
+                                            gestureScale = 1f
+                                            gestureX = 0f
+                                            gestureY = 0f
                                             consumedByPanOrZoom = isMultiTouch
                                         } else {
-                                            val maxX = (pdfContainerSize.width * (newScale - 1f)) / 2f
-                                            val maxY = (pdfContainerSize.height * (newScale - 1f)) / 2f
-                                            pdfScale = newScale
-                                            val nextOffset = Offset(
-                                                (pdfOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                (pdfOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                            val (nextX, nextY) = clampZoomPanOffset(
+                                                gestureX + panChange.x,
+                                                gestureY + panChange.y,
+                                                pdfContainerSize.width.toFloat(),
+                                                pdfContainerSize.height.toFloat(),
+                                                newScale
                                             )
-                                            pdfOffset = nextOffset
-                                            consumedByPanOrZoom = isMultiTouch ||
-                                                kotlin.math.abs(nextOffset.x - prevOffset.x) > 0.5f ||
-                                                kotlin.math.abs(nextOffset.y - prevOffset.y) > 0.5f
+                                            gestureScale = newScale
+                                            gestureX = nextX
+                                            gestureY = nextY
+                                            consumedByPanOrZoom = shouldConsumePdfPanOrZoom(
+                                                isMultiTouch, prevX, prevY, nextX, nextY
+                                            )
+                                        }
+                                        val s = gestureScale
+                                        val x = gestureX
+                                        val y = gestureY
+                                        scope.launch {
+                                            pdfScaleAnim.snapTo(s)
+                                            pdfOffsetXAnim.snapTo(x)
+                                            pdfOffsetYAnim.snapTo(y)
                                         }
                                     }
                                     if (consumedByPanOrZoom) {
@@ -3377,36 +3455,54 @@ fun InAppPdfViewer(
                             translationY = pdfOffset.y
                         },
                         userScrollEnabled = true,
-                        contentPadding = PaddingValues(start = 8.dp, top = 8.dp, end = 8.dp, bottom = 16.dp + navBarBottom),
+                        contentPadding = PaddingValues(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 76.dp + navBarBottom),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         items(pageCount, key = { it }) { pageIndex ->
-                            PdfPageImage(
-                                pdfHandle = pdfHandle,
-                                pageIndex = pageIndex,
-                                renderMutex = renderMutex,
-                                pageCache = pageCache
-                            )
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                                PdfPageImage(
+                                    pdfHandle = pdfHandle,
+                                    pageIndex = pageIndex,
+                                    renderMutex = renderMutex,
+                                    pageCache = pageCache,
+                                    isNightMode = isPdfNightMode,
+                                    modifier = Modifier.fillMaxWidth().widthIn(max = 720.dp)
+                                )
+                            }
                         }
                     }
-                    Surface(
-                        modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 14.dp),
-                        shape = RoundedCornerShape(50),
-                        color = AmoledPalette.Chrome.copy(alpha = 0.85f),
-                        border = BorderStroke(1.dp, AmoledPalette.Border)
-                    ) {
-                        Text(
-                            ltrIsolate("${(currentPageIndex + 1).coerceIn(1, pageCount)} / $pageCount"),
-                            color = AmoledPalette.TextPrimary,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
+                    VaultPdfFloatingControlsBar(
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        context = context,
+                        currentPageIndex = currentPageIndex,
+                        pageCount = pageCount,
+                        pdfScale = pdfScale,
+                        ltrIsolate = ::ltrIsolate,
+                        onOpenGoToPage = { showGoToPageDialog = true },
+                        onResetZoom = { animatePdfTransform(1f, 0f, 0f) }
+                    )
                 }
             }
-            else -> Text(AppLanguage.text(context, "Unsupported document format. Import PDF or plain text files.", "تنسيق المستند غير مدعوم. استورد ملفات PDF أو ملفات نصية عادية."), color = AmoledPalette.TextPrimary, modifier = Modifier.padding(16.dp))
+            else -> VaultDocumentErrorCard(
+                context = context,
+                title = AppLanguage.text(context, "Unsupported format", "تنسيق غير مدعوم"),
+                message = AppLanguage.text(context, "Unsupported document format. Import PDF or plain text files.", "تنسيق المستند غير مدعوم. استورد ملفات PDF أو ملفات نصية عادية."),
+                onRetry = null,
+                onRestoreToDevice = { exitPdfViewer { onClose(); onRestoreItemToDevice(item) } }
+            )
         }
+    }
+    if (showGoToPageDialog && pageCount > 1) {
+        VaultPdfGoToPageDialog(
+            context = context,
+            currentPageIndex = currentPageIndex,
+            pageCount = pageCount,
+            onDismiss = { showGoToPageDialog = false },
+            onJumpToPage = { targetIndex ->
+                showGoToPageDialog = false
+                scope.launch { listState.animateScrollToItem(targetIndex) }
+            }
+        )
     }
     if (showFileInfo) VaultFileInfoDialog(item, dateFormatter,
         if (!isTextDocument && pageCount > 0) listOf(AppLanguage.text(context, "Pages", "الصفحات") to "$pageCount") else emptyList(),
@@ -3425,10 +3521,19 @@ private fun PdfPageImage(
     pdfHandle: PdfDocumentHandle?,
     pageIndex: Int,
     renderMutex: Mutex,
-    pageCache: LruCache<Int, Bitmap>
+    pageCache: LruCache<Int, Bitmap>,
+    isNightMode: Boolean,
+    modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
-    val renderResult by produceState<Pair<Bitmap?, Boolean>>(initialValue = null to false, pdfHandle, pageIndex) {
+    var pageRetryKey by remember(pageIndex) { mutableIntStateOf(0) }
+    val renderResult by produceState<Pair<Bitmap?, Boolean>>(
+        initialValue = null to false,
+        pdfHandle,
+        pageIndex,
+        pageRetryKey
+    ) {
+        value = null to false
         val cached = pageCache.get(pageIndex)
         val rendered = if (cached != null) cached else withContext(Dispatchers.IO) {
             pdfHandle?.renderPage(renderMutex, pageIndex)
@@ -3438,24 +3543,13 @@ private fun PdfPageImage(
     val bitmap = renderResult.first
     val isFinished = renderResult.second
 
-    if (bitmap != null) {
-        Image(
-            bitmap = bitmap.asImageBitmap(),
-            contentDescription = AppLanguage.text(context, "PDF page ${pageIndex + 1}", "صفحة PDF رقم ${pageIndex + 1}"),
-            contentScale = ContentScale.FillWidth,
-            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(6.dp)).background(Color.White)
-        )
-    } else if (isFinished) {
-        Box(
-            Modifier.fillMaxWidth().clip(RoundedCornerShape(10.dp)).background(AmoledPalette.Card)
-                .border(1.dp, AmoledPalette.Border, RoundedCornerShape(10.dp)).padding(20.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(AppLanguage.text(context, "Could not render page ${pageIndex + 1}.", "تعذّر عرض الصفحة ${pageIndex + 1}."), color = AmoledPalette.TextSecondary)
-        }
-    } else {
-        Box(Modifier.fillMaxWidth().height(180.dp), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator(color = AmoledPalette.Accent)
-        }
-    }
+    VaultPdfPageCard(
+        context = context,
+        pageIndex = pageIndex,
+        bitmap = bitmap,
+        isFinished = isFinished,
+        isNightMode = isNightMode,
+        onRetryPage = { pageCache.remove(pageIndex); pageRetryKey++ },
+        modifier = modifier
+    )
 }
