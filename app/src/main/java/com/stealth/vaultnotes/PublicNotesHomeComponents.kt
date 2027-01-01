@@ -229,6 +229,7 @@ fun PublicNotesTopBar(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PublicNotesSearchAndTabsBar(
     context: Context,
