@@ -465,6 +465,9 @@ fun SecretVaultScreen(
     var currentPass by remember { mutableStateOf("") }
     var newPass by remember { mutableStateOf("") }
     var confirmPass by remember { mutableStateOf("") }
+    var currentPassError by remember { mutableStateOf<String?>(null) }
+    var newPassError by remember { mutableStateOf<String?>(null) }
+    var confirmPassError by remember { mutableStateOf<String?>(null) }
     var showPass by remember { mutableStateOf(false) }
     var isUpdatingPasscode by remember { mutableStateOf(false) }
     var isDiagnosticsLoading by remember { mutableStateOf(false) }
@@ -491,40 +494,53 @@ fun SecretVaultScreen(
 
     fun resetChangePasscodeDialog() {
         currentPass = ""; newPass = ""; confirmPass = ""; showPass = false; showChangePasscodeDialog = false
+        currentPassError = null; newPassError = null; confirmPassError = null
     }
     fun submitPasscodeChange() {
         if (isUpdatingPasscode) return
+        currentPassError = null
+        newPassError = null
+        confirmPassError = null
         val cleanCurrent = currentPass.trim()
         val cleanNew = newPass.trim()
-        when {
-            cleanCurrent.isBlank() || cleanNew.isBlank() || confirmPass.isBlank() ->
-                Toast.makeText(context, AppLanguage.text(context, "Please fill in all fields.", "يرجى ملء جميع الحقول."), Toast.LENGTH_SHORT).show()
-            cleanNew != confirmPass.trim() ->
-                Toast.makeText(context, AppLanguage.text(context, "New passcodes do not match.", "رمزا المرور الجديدان غير متطابقين."), Toast.LENGTH_SHORT).show()
-            else -> {
-                isUpdatingPasscode = true
-                scope.launch {
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching { SecurityCrypto.changeActiveSessionPasscode(context, cleanCurrent, cleanNew) }
-                            .getOrDefault(PasscodeUpdateResult.FAILED)
-                    }
-                    isUpdatingPasscode = false
-                    when (result) {
-                        PasscodeUpdateResult.SUCCESS -> {
-                            resetChangePasscodeDialog()
-                            Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
-                        }
-                        PasscodeUpdateResult.WRONG_CURRENT ->
-                            Toast.makeText(context, AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح."), Toast.LENGTH_LONG).show()
-                        PasscodeUpdateResult.COLLIDES_WITH_OTHER -> {
-                            val message = if (!isDecoyMode) AppLanguage.text(context, "New passcode cannot match the decoy passcode.", "لا يمكن أن يتطابق رمز المرور الجديد مع رمز خزنة التمويه.")
-                                else AppLanguage.text(context, "Please choose a different passcode.", "يرجى اختيار رمز مرور مختلف.")
-                            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
-                        }
-                        PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
-                            Toast.makeText(context, AppLanguage.text(context, "Could not update passcode.", "تعذّر تحديث رمز المرور."), Toast.LENGTH_LONG).show()
-                    }
+        when (validatePasscodeChangeInput(currentPass, newPass, confirmPass)) {
+            PasscodeFormError.EMPTY_CURRENT -> {
+                currentPassError = AppLanguage.text(context, "Please enter the current passcode.", "يرجى إدخال رمز المرور الحالي.")
+                return
+            }
+            PasscodeFormError.EMPTY_NEW -> {
+                newPassError = AppLanguage.text(context, "Please enter a new passcode.", "يرجى إدخال رمز مرور جديد.")
+                return
+            }
+            PasscodeFormError.EMPTY_CONFIRM -> {
+                confirmPassError = AppLanguage.text(context, "Please confirm the new passcode.", "يرجى تأكيد رمز المرور الجديد.")
+                return
+            }
+            PasscodeFormError.MISMATCH -> {
+                confirmPassError = AppLanguage.text(context, "New passcodes do not match.", "رمزا المرور الجديدان غير متطابقين.")
+                return
+            }
+            null -> Unit
+        }
+        isUpdatingPasscode = true
+        scope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { SecurityCrypto.changeActiveSessionPasscode(context, cleanCurrent, cleanNew) }
+                    .getOrDefault(PasscodeUpdateResult.FAILED)
+            }
+            isUpdatingPasscode = false
+            when (result) {
+                PasscodeUpdateResult.SUCCESS -> {
+                    resetChangePasscodeDialog()
+                    Toast.makeText(context, AppLanguage.text(context, "Passcode updated successfully ✅", "تم تغيير رمز المرور بنجاح ✅"), Toast.LENGTH_SHORT).show()
                 }
+                PasscodeUpdateResult.WRONG_CURRENT ->
+                    currentPassError = AppLanguage.text(context, "Current passcode is incorrect.", "رمز المرور الحالي غير صحيح.")
+                PasscodeUpdateResult.COLLIDES_WITH_OTHER ->
+                    newPassError = if (!isDecoyMode) AppLanguage.text(context, "New passcode cannot match the decoy passcode.", "لا يمكن أن يتطابق رمز المرور الجديد مع رمز خزنة التمويه.")
+                    else AppLanguage.text(context, "Please choose a different passcode.", "يرجى اختيار رمز مرور مختلف.")
+                PasscodeUpdateResult.INVALID_INPUT, PasscodeUpdateResult.FAILED ->
+                    newPassError = AppLanguage.text(context, "Could not update passcode.", "تعذّر تحديث رمز المرور.")
             }
         }
     }
