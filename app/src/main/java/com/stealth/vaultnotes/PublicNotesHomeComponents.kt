@@ -53,31 +53,36 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.animateColorAsState
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.animation.core.Animatable
 
 @Composable
 fun PublicNotesTopBar(
     context: Context,
     showTrashBin: Boolean,
-    isScrolled: Boolean,
+    isScrolledProvider: () -> Boolean,
     isGridMode: Boolean,
     activeNotesCount: Int,
     trashedNotesCount: Int,
@@ -89,20 +94,21 @@ fun PublicNotesTopBar(
     onExportJson: () -> Unit,
     onImportJson: () -> Unit
 ) {
-    val backgroundColor by animateColorAsState(
-        targetValue = if (isScrolled) AmoledPalette.Chrome else AmoledPalette.Canvas,
-        label = "publicTopBarBackground"
-    )
-    val dividerColor by animateColorAsState(
-        targetValue = if (isScrolled) AmoledPalette.BorderSubtle else Color.Transparent,
-        label = "publicTopBarDivider"
-    )
+    val backgroundColor = remember { Animatable(AmoledPalette.Canvas) }
+    val dividerColor = remember { Animatable(Color.Transparent) }
+    val currentIsScrolledProvider = rememberUpdatedState(isScrolledProvider)
+    LaunchedEffect(Unit) {
+        snapshotFlow { currentIsScrolledProvider.value() }.collectLatest { scrolled ->
+            backgroundColor.animateTo(if (scrolled) AmoledPalette.Chrome else AmoledPalette.Canvas)
+            dividerColor.animateTo(if (scrolled) AmoledPalette.BorderSubtle else Color.Transparent)
+        }
+    }
     val isArabic = AppLanguage.getLanguage(context) == AppLanguage.ARABIC
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .background(backgroundColor)
+            .drawBehind { drawRect(backgroundColor.value) }
             .statusBarsPadding()
     ) {
         Row(
@@ -224,7 +230,7 @@ fun PublicNotesTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(0.5.dp)
-                .background(dividerColor)
+                .drawBehind { drawRect(dividerColor.value) }
         )
     }
 }
@@ -428,38 +434,45 @@ fun PublicNotesSectionHeader(
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun PublicNoteCard(
-    context: Context,
-    note: NoteItem,
-    inTrash: Boolean,
+    model: PublicNoteCardModel,
     isGridMode: Boolean,
     isArabic: Boolean,
-    nowMs: Long,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit,
-    onRestoreClick: () -> Unit,
-    onDeleteForeverClick: () -> Unit,
+    pinnedLabel: String,
+    untitledLabel: String,
+    restoreContentDescription: String,
+    deleteForeverContentDescription: String,
+    onClick: (String) -> Unit,
+    onLongClick: (String) -> Unit,
+    onRestoreClick: (String) -> Unit,
+    onDeleteForeverClick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val haptic = LocalHapticFeedback.current
-    val pinned = !inTrash && note.isPinned
-    val daysLeft = if (inTrash) computeTrashDaysRemaining(note.trashedAt, nowMs) else 0L
-    val urgent = inTrash && isTrashUrgent(daysLeft)
+    val pinned = !model.inTrash && model.isPinned
     val cardShape = AmoledCardShape
+    val cardBackgroundColor = if (pinned) {
+        AmoledPalette.PinTint.compositeOver(AmoledPalette.Card)
+    } else {
+        AmoledPalette.Card
+    }
+    val noteTextStyle = TextStyle(
+        textDirection = if (model.isRtl) TextDirection.Rtl else TextDirection.Ltr
+    )
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .clip(cardShape)
-            .background(AmoledPalette.Card)
+            .background(cardBackgroundColor)
             .then(
                 if (pinned) Modifier.border(1.dp, AmoledPalette.PinBorder, cardShape)
                 else Modifier.border(1.dp, AmoledPalette.BorderSubtle, cardShape)
             )
             .combinedClickable(
-                onClick = onClick,
+                onClick = { onClick(model.id) },
                 onLongClick = {
                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                    onLongClick()
+                    onLongClick(model.id)
                 }
             )
             .padding(14.dp)
@@ -473,44 +486,34 @@ fun PublicNoteCard(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     Icon(Icons.Default.PushPin, contentDescription = null, tint = AmoledPalette.PinAmber, modifier = Modifier.size(12.dp))
-                    Text(AppLanguage.text(context, "Pinned", "مثبّتة"), color = AmoledPalette.PinAmber, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                    Text(pinnedLabel, color = AmoledPalette.PinAmber, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                 }
             }
             Spacer(Modifier.height(8.dp))
         }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(cardShape)
-                .background(if (pinned) AmoledPalette.PinTint else Color.Transparent)
-                .padding(if (pinned) 2.dp else 0.dp)
-        ) {
-            CompositionLocalProvider(
-                LocalLayoutDirection provides if (isNoteRtl(note.textDirection)) LayoutDirection.Rtl else LayoutDirection.Ltr
-            ) {
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                    Text(
-                        text = note.title.ifBlank {
-                            AppLanguage.text(context, "Untitled note", "ملاحظة بدون عنوان")
-                        },
-                        color = if (note.title.isBlank()) AmoledPalette.TextSecondary else AmoledPalette.TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = if (isGridMode) 2 else 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    if (note.plainTextPreview.isNotBlank()) {
-                        Text(
-                            note.plainTextPreview,
-                            color = AmoledPalette.TextSecondary,
-                            fontSize = 13.5.sp,
-                            lineHeight = 19.sp,
-                            maxLines = if (isGridMode) 4 else 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+            Text(
+                text = if (model.isTitleBlank) untitledLabel else model.title,
+                modifier = Modifier.fillMaxWidth(),
+                style = noteTextStyle,
+                color = if (model.isTitleBlank) AmoledPalette.TextSecondary else AmoledPalette.TextPrimary,
+                fontSize = 15.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = if (isGridMode) 2 else 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (model.preview.isNotBlank()) {
+                Text(
+                    model.preview,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = noteTextStyle,
+                    color = AmoledPalette.TextSecondary,
+                    fontSize = 13.5.sp,
+                    lineHeight = 19.sp,
+                    maxLines = if (isGridMode) 4 else 2,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
         }
 
@@ -521,12 +524,12 @@ fun PublicNoteCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Text(
-                formatRelativeNoteTimestamp(timestampMs = note.updatedAt, nowMs = nowMs, isArabic = isArabic),
+                model.formattedTimestamp,
                 color = AmoledPalette.TextMuted,
                 fontSize = 11.5.sp,
                 maxLines = 1
             )
-            if (hasNoteDrawing(note.drawingPathsJson)) {
+            if (model.hasDrawing) {
                 Icon(
                     Icons.Default.Brush,
                     contentDescription = null,
@@ -535,16 +538,16 @@ fun PublicNoteCard(
                 )
             }
             Spacer(Modifier.weight(1f))
-            if (inTrash) {
+            if (model.inTrash) {
                 Box(
                     modifier = Modifier
                         .clip(AmoledPillShape)
-                        .background(if (urgent) AmoledPalette.DangerMuted else AmoledPalette.PinTint)
+                        .background(if (model.isTrashUrgent) AmoledPalette.DangerMuted else AmoledPalette.PinTint)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
                     Text(
-                        if (isArabic) "متبقي $daysLeft يوم" else "$daysLeft d left",
-                        color = if (urgent) AmoledPalette.Danger else AmoledPalette.PinAmber,
+                        if (isArabic) "متبقي ${model.daysLeft} يوم" else "${model.daysLeft}d left",
+                        color = if (model.isTrashUrgent) AmoledPalette.Danger else AmoledPalette.PinAmber,
                         fontSize = 11.5.sp,
                         maxLines = 1
                     )
@@ -552,19 +555,19 @@ fun PublicNoteCard(
             }
         }
 
-        if (inTrash) {
+        if (model.inTrash) {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                AmoledCircleIconButton(onClick = onRestoreClick, size = 42.dp) {
-                    Icon(Icons.Default.RestoreFromTrash, contentDescription = AppLanguage.text(context, "Restore", "استعادة"), tint = AmoledPalette.Success)
+                AmoledCircleIconButton(onClick = { onRestoreClick(model.id) }, size = 42.dp) {
+                    Icon(Icons.Default.RestoreFromTrash, contentDescription = restoreContentDescription, tint = AmoledPalette.Success)
                 }
                 Spacer(Modifier.width(8.dp))
-                AmoledCircleIconButton(onClick = onDeleteForeverClick, size = 42.dp) {
-                    Icon(Icons.Default.DeleteForever, contentDescription = AppLanguage.text(context, "Delete forever", "حذف نهائي"), tint = AmoledPalette.Danger)
+                AmoledCircleIconButton(onClick = { onDeleteForeverClick(model.id) }, size = 42.dp) {
+                    Icon(Icons.Default.DeleteForever, contentDescription = deleteForeverContentDescription, tint = AmoledPalette.Danger)
                 }
             }
         }
