@@ -1328,6 +1328,13 @@ fun SecretVaultScreen(
             return
         }
     }
+    val subFolders = remember(vaultFiles, currentMediaType, savedSubFolders) {
+        val set = linkedSetOf(savedSubFolders.firstOrNull() ?: "General")
+        set.addAll(savedSubFolders)
+        vaultFiles.filter { !it.isTrashed && it.mediaType == currentMediaType }.forEach { set.add(it.subFolder) }
+        set.toList()
+    }
+
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val isWideLayout = isWideScreenWidth(maxWidth)
         val isArabic = currentLanguage == AppLanguage.ARABIC
