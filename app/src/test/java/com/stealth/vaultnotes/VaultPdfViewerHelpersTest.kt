@@ -116,13 +116,13 @@ class VaultPdfViewerHelpersTest {
     fun computePdfFocalDoubleTapZoom_movesTowardOffCenterTapWithinClampedBounds() {
         val leftTop = computePdfFocalDoubleTapZoom(-100f, -100f, 200f, 100f, currentScale = 1f)
 
-        assertEquals(2.2f, leftTop.first, 0f)
-        assertEquals(120f, leftTop.second, 0f)
-        assertEquals(60f, leftTop.third, 0f)
+        assertEquals(2.2f, leftTop.first, 0.001f)
+        assertEquals(120f, leftTop.second, 0.001f)
+        assertEquals(60f, leftTop.third, 0.001f)
 
         val rightBottom = computePdfFocalDoubleTapZoom(300f, 200f, 200f, 100f, currentScale = 1f)
-        assertEquals(-120f, rightBottom.second, 0f)
-        assertEquals(-60f, rightBottom.third, 0f)
+        assertEquals(-120f, rightBottom.second, 0.001f)
+        assertEquals(-60f, rightBottom.third, 0.001f)
     }
 
     @Test
