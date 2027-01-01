@@ -1852,7 +1852,7 @@ fun SecretVaultScreen(
                         }
 
                         if (isGridView) {
-                            val gridColumns = vaultMediaGridColumns(maxWidth.value.toInt())
+                            val gridColumns = vaultMediaGridColumns(this@BoxWithConstraints.maxWidth.value.toInt())
                             LazyVerticalGrid(
                                 state = mediaGridState, columns = GridCells.Fixed(gridColumns),
                                 modifier = Modifier.fillMaxWidth().weight(1f),
