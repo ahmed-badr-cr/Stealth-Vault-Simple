@@ -34,6 +34,10 @@ import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.ui.draw.alpha
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -2472,8 +2476,14 @@ fun InAppMediaPagerViewer(
     var activePreview by remember { mutableStateOf<Pair<String, File>?>(null) }
     var previewFailed by remember { mutableStateOf(false) }
     var playerLoadStartedAt by remember { mutableLongStateOf(0L) }
-    var photoScale by remember { mutableFloatStateOf(1f) }
-    var photoOffset by remember { mutableStateOf(Offset.Zero) }
+    val coroutineScope = rememberCoroutineScope()
+    var retryToken by remember { mutableIntStateOf(0) }
+    var showVideoChrome by remember { mutableStateOf(true) }
+    val photoScaleAnim = remember { Animatable(1f) }
+    val photoOffsetXAnim = remember { Animatable(0f) }
+    val photoOffsetYAnim = remember { Animatable(0f) }
+    val photoScale = photoScaleAnim.value
+    val photoOffset = Offset(photoOffsetXAnim.value, photoOffsetYAnim.value)
     var photoContainerSize by remember { mutableStateOf(IntSize.Zero) }
     var showViewerMenu by remember { mutableStateOf(false) }
     var showPhotoControls by remember { mutableStateOf(true) }
@@ -2499,6 +2509,15 @@ fun InAppMediaPagerViewer(
     val currentItemState = rememberUpdatedState(currentItem)
     val lifecycleOwner = context as? LifecycleOwner
 
+    fun animatePhotoTransform(targetScale: Float, targetX: Float, targetY: Float) {
+        coroutineScope.launch {
+            val spec = spring<Float>(stiffness = Spring.StiffnessMediumLow)
+            launch { photoScaleAnim.animateTo(targetScale, spec) }
+            launch { photoOffsetXAnim.animateTo(targetX, spec) }
+            launch { photoOffsetYAnim.animateTo(targetY, spec) }
+        }
+    }
+
     fun pausePlaybackIfNeeded() {
         if (exoPlayer.playWhenReady || exoPlayer.isPlaying) {
             exoPlayer.pause()
@@ -2514,8 +2533,10 @@ fun InAppMediaPagerViewer(
     }
 
     LaunchedEffect(currentItem?.id) {
-        photoScale = 1f
-        photoOffset = Offset.Zero
+        photoScaleAnim.snapTo(1f)
+        photoOffsetXAnim.snapTo(0f)
+        photoOffsetYAnim.snapTo(0f)
+        showVideoChrome = true
     }
 
     fun exitViewer() {
@@ -2606,7 +2627,8 @@ fun InAppMediaPagerViewer(
         }
     }
 
-    LaunchedEffect(currentItem?.id) {
+    LaunchedEffect(currentItem?.id, retryToken) {
+        showVideoChrome = true
         // Detach and stop the previous media source before its decrypted file is removed.
         exoPlayer.pause()
         exoPlayer.stop()
@@ -2676,7 +2698,7 @@ fun InAppMediaPagerViewer(
 
     val currentPreviewFile = activePreview?.takeIf { it.first == currentItem?.id }?.second
 
-    val currentBitmap by produceState<Bitmap?>(initialValue = null, currentPreviewFile, currentItem?.id) {
+    val currentBitmap by produceState<Bitmap?>(initialValue = null, currentPreviewFile, currentItem?.id, retryToken) {
         value = if (currentItem?.mediaType == VaultMediaType.PHOTO && currentPreviewFile != null) {
             withContext(Dispatchers.IO) {
                 try {
@@ -2693,6 +2715,30 @@ fun InAppMediaPagerViewer(
         } else null
     }
 
+    val isVideoActive = currentItem?.mediaType == VaultMediaType.VIDEO
+    val showTopChrome = if (isVideoActive) {
+        shouldShowVideoViewerChrome(
+            controllerVisible = showVideoChrome,
+            isPreviewReady = currentPreviewFile != null,
+            previewFailed = previewFailed,
+            showViewerMenu = showViewerMenu
+        )
+    } else {
+        shouldShowPhotoViewerChrome(
+            showPhotoControls = showPhotoControls,
+            photoScale = photoScale,
+            previewFailed = previewFailed,
+            showViewerMenu = showViewerMenu
+        )
+    }
+    val showPhotoBottomDock = currentItem?.mediaType == VaultMediaType.PHOTO &&
+        !previewFailed && currentBitmap != null && showPhotoControls && photoScale <= 1.01f
+    val trashedDaysLeft = currentItem?.takeIf { it.isTrashed }?.let { daysRemainingInTrash(it.trashedAt) }
+    val trashBadgeText = trashedDaysLeft?.let {
+        AppLanguage.text(context, "Trash • ${it}d", "المحذوفات • $it ي")
+    }
+    val isTrashUrgent = trashedDaysLeft?.let { isVaultTrashUrgent(it) } == true
+
     Box(Modifier.fillMaxSize().background(AmoledPalette.Canvas)) {
         HorizontalPager(
             state = pagerState,
@@ -2702,229 +2748,265 @@ fun InAppMediaPagerViewer(
             val item = items.getOrNull(page) ?: return@HorizontalPager
             val isCurrentPage = pagerState.currentPage == page
             val pagePreviewFile = activePreview?.takeIf { it.first == item.id }?.second
+            val memoryCachedThumb = remember(item.id, item.mediaType) {
+                viewerMemoryThumbnailCacheKey(item.id, item.mediaType)?.let { key ->
+                    VaultThumbnailCache.get(key)?.takeIf { !it.isRecycled }
+                }
+            }
 
-            if (!isCurrentPage) {
-                // Pager may compose adjacent pages, but they do not decrypt or allocate decoders.
-                Box(Modifier.fillMaxSize().background(AmoledPalette.Canvas))
-            } else if (pagePreviewFile == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    if (previewFailed) {
-                        Text(
-                            AppLanguage.text(context, "Unable to load this media preview. Try again or restore the file.", "تعذّر تحميل معاينة هذا الملف. حاول مرة أخرى أو استعد الملف."),
-                            color = AmoledPalette.TextPrimary,
-                            modifier = Modifier.padding(24.dp)
-                        )
-                    } else {
-                        CircularProgressIndicator(color = AmoledPalette.Accent)
-                    }
-                }
-            } else if (item.mediaType == VaultMediaType.PHOTO) {
-                Box(Modifier.fillMaxSize().onSizeChanged { photoContainerSize = it }.clipToBounds(), contentAlignment = Alignment.Center) {
-                    if (currentBitmap != null) {
-                        Image(
-                            bitmap = currentBitmap!!.asImageBitmap(),
-                            contentDescription = item.originalName,
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                                .graphicsLayer {
-                                    scaleX = photoScale
-                                    scaleY = photoScale
-                                    translationX = photoOffset.x
-                                    translationY = photoOffset.y
-                                }
-                                .pointerInput(item.id) {
-                                    detectTapGestures(
-                                        onTap = { showPhotoControls = !showPhotoControls },
-                                        onDoubleTap = {
-                                            if (photoScale > 1.05f) { photoScale = 1f; photoOffset = Offset.Zero }
-                                            else { photoScale = 2.5f; photoOffset = Offset.Zero }
-                                        }
-                                    )
-                                }
-                                .pointerInput(item.id) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            val zoomChange = event.calculateZoom()
-                                            val panChange = event.calculatePan()
-                                            val isMultiTouch = event.changes.size > 1
-                                            if (isMultiTouch || photoScale > 1.01f) {
-                                                val newScale = (photoScale * zoomChange).coerceIn(1f, 5f)
-                                                if (newScale <= 1.01f) {
-                                                    photoScale = 1f
-                                                    photoOffset = Offset.Zero
-                                                } else {
-                                                    val maxX = (photoContainerSize.width * (newScale - 1f)) / 2f
-                                                    val maxY = (photoContainerSize.height * (newScale - 1f)) / 2f
-                                                    photoScale = newScale
-                                                    photoOffset = Offset(
-                                                        (photoOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                        (photoOffset.y + panChange.y).coerceIn(-maxY, maxY)
-                                                    )
-                                                }
-                                                if (isMultiTouch || (photoScale > 1.01f && panChange != Offset.Zero)) {
-                                                    event.changes.forEach { if (it.positionChanged()) it.consume() }
-                                                }
-                                            }
-                                        } while (event.changes.any { it.pressed })
-                                    }
-                                }
-                        )
-                    } else if (previewFailed) {
-                        Text(
-                            AppLanguage.text(context, "Unable to decode this photo preview.", "تعذّر فك ترميز معاينة هذه الصورة."),
-                            color = AmoledPalette.TextPrimary,
-                            modifier = Modifier.padding(24.dp)
-                        )
-                    } else {
-                        CircularProgressIndicator(color = AmoledPalette.Accent)
-                    }
-                }
-            } else if (item.mediaType == VaultMediaType.VIDEO) {
-                if (previewFailed) {
+            when {
+                !isCurrentPage -> {
                     Box(
                         Modifier.fillMaxSize().background(AmoledPalette.Canvas),
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            AppLanguage.text(context, "Unable to play this video. The file may be corrupted or unsupported.", "تعذّر تشغيل هذا الفيديو. قد يكون الملف تالفًا أو بترميز غير مدعوم."),
-                            color = AmoledPalette.TextPrimary,
-                            modifier = Modifier.padding(24.dp),
-                            textAlign = TextAlign.Center
-                        )
+                        if (memoryCachedThumb != null) {
+                            Image(
+                                bitmap = memoryCachedThumb.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().alpha(0.55f)
+                            )
+                        }
                     }
-                } else {
-                    Box(Modifier.fillMaxSize()) {
+                }
+                pagePreviewFile == null -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        if (memoryCachedThumb != null) {
+                            Image(
+                                bitmap = memoryCachedThumb.asImageBitmap(),
+                                contentDescription = null,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize().alpha(0.45f)
+                            )
+                        }
+                        if (previewFailed) {
+                            VaultMediaViewerErrorCard(
+                                context = context,
+                                mediaType = item.mediaType,
+                                title = AppLanguage.text(context, "Preview unavailable", "تعذّر عرض المعاينة"),
+                                message = AppLanguage.text(
+                                    context,
+                                    "Unable to load this media preview. Try again or restore the file.",
+                                    "تعذّر تحميل معاينة هذا الملف. حاول مرة أخرى أو استعد الملف."
+                                ),
+                                onRetry = { retryToken++ },
+                                onRestoreToDevice = { exitViewer(); onRestoreItemToDevice(item) }
+                            )
+                        } else {
+                            VaultMediaViewerLoadingOverlay(
+                                caption = if (item.mediaType == VaultMediaType.VIDEO) {
+                                    AppLanguage.text(context, "Preparing video...", "جارٍ تجهيز الفيديو...")
+                                } else {
+                                    AppLanguage.text(context, "Loading preview...", "جارٍ تحميل المعاينة...")
+                                }
+                            )
+                        }
+                    }
+                }
+                item.mediaType == VaultMediaType.PHOTO -> {
+                    Box(
+                        Modifier.fillMaxSize().onSizeChanged { photoContainerSize = it }.clipToBounds(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (currentBitmap != null) {
+                            Image(
+                                bitmap = currentBitmap!!.asImageBitmap(),
+                                contentDescription = item.originalName,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                                    .graphicsLayer {
+                                        scaleX = photoScale
+                                        scaleY = photoScale
+                                        translationX = photoOffset.x
+                                        translationY = photoOffset.y
+                                    }
+                                    .pointerInput(item.id) {
+                                        detectTapGestures(
+                                            onTap = { showPhotoControls = !showPhotoControls },
+                                            onDoubleTap = { tapOffset ->
+                                                val (targetScale, targetX, targetY) = computeFocalDoubleTapZoom(
+                                                    tapX = tapOffset.x,
+                                                    tapY = tapOffset.y,
+                                                    containerWidth = photoContainerSize.width.toFloat(),
+                                                    containerHeight = photoContainerSize.height.toFloat(),
+                                                    currentScale = photoScaleAnim.value
+                                                )
+                                                animatePhotoTransform(targetScale, targetX, targetY)
+                                            }
+                                        )
+                                    }
+                                    .pointerInput(item.id) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false)
+                                            var gestureScale = photoScaleAnim.value
+                                            var gestureX = photoOffsetXAnim.value
+                                            var gestureY = photoOffsetYAnim.value
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val zoomChange = event.calculateZoom()
+                                                val panChange = event.calculatePan()
+                                                val isMultiTouch = event.changes.size > 1
+                                                if (isMultiTouch || gestureScale > 1.01f) {
+                                                    val newScale = (gestureScale * zoomChange).coerceIn(1f, 5f)
+                                                    if (newScale <= 1.01f) {
+                                                        gestureScale = 1f
+                                                        gestureX = 0f
+                                                        gestureY = 0f
+                                                    } else {
+                                                        val (clampedX, clampedY) = clampZoomPanOffset(
+                                                            gestureX + panChange.x,
+                                                            gestureY + panChange.y,
+                                                            photoContainerSize.width.toFloat(),
+                                                            photoContainerSize.height.toFloat(),
+                                                            newScale
+                                                        )
+                                                        gestureScale = newScale
+                                                        gestureX = clampedX
+                                                        gestureY = clampedY
+                                                    }
+                                                    val s = gestureScale
+                                                    val x = gestureX
+                                                    val y = gestureY
+                                                    coroutineScope.launch {
+                                                        photoScaleAnim.snapTo(s)
+                                                        photoOffsetXAnim.snapTo(x)
+                                                        photoOffsetYAnim.snapTo(y)
+                                                    }
+                                                    if (isMultiTouch || (gestureScale > 1.01f && panChange != Offset.Zero)) {
+                                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                                    }
+                                                }
+                                            } while (event.changes.any { it.pressed })
+                                        }
+                                    }
+                            )
+                        } else if (previewFailed) {
+                            VaultMediaViewerErrorCard(
+                                context = context,
+                                mediaType = item.mediaType,
+                                title = AppLanguage.text(context, "Photo decode failed", "تعذّر فك ترميز الصورة"),
+                                message = AppLanguage.text(context, "Unable to decode this photo preview.", "تعذّر فك ترميز معاينة هذه الصورة."),
+                                onRetry = { retryToken++ },
+                                onRestoreToDevice = { exitViewer(); onRestoreItemToDevice(item) }
+                            )
+                        } else {
+                            if (memoryCachedThumb != null) {
+                                Image(
+                                    bitmap = memoryCachedThumb.asImageBitmap(),
+                                    contentDescription = null,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize().alpha(0.45f)
+                                )
+                            }
+                            VaultMediaViewerLoadingOverlay(
+                                caption = AppLanguage.text(context, "Loading preview...", "جارٍ تحميل المعاينة...")
+                            )
+                        }
+                    }
+                }
+                item.mediaType == VaultMediaType.VIDEO -> {
+                    if (previewFailed) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            VaultMediaViewerErrorCard(
+                                context = context,
+                                mediaType = item.mediaType,
+                                title = AppLanguage.text(context, "Playback error", "تعذّر تشغيل الفيديو"),
+                                message = AppLanguage.text(
+                                    context,
+                                    "Unable to play this video. The file may be corrupted or unsupported.",
+                                    "تعذّر تشغيل هذا الفيديو. قد يكون الملف تالفًا أو بترميز غير مدعوم."
+                                ),
+                                onRetry = { retryToken++ },
+                                onRestoreToDevice = { exitViewer(); onRestoreItemToDevice(item) }
+                            )
+                        }
+                    } else {
                         AndroidView(
-                            modifier = Modifier.fillMaxSize(),
+                            modifier = Modifier.fillMaxSize().then(
+                                if (isFullscreenLandscape) Modifier.displayCutoutPadding() else Modifier
+                            ),
                             factory = { ctx ->
                                 PlayerView(ctx).apply {
+                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                    setBackgroundColor(android.graphics.Color.BLACK)
                                     player = exoPlayer
                                     useController = true
                                     setShowFastForwardButton(true)
                                     setShowRewindButton(true)
+                                    setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
+                                        showVideoChrome = visibility == android.view.View.VISIBLE
+                                    })
                                 }
                             },
                             update = { playerView ->
                                 if (playerView.player !== exoPlayer) playerView.player = exoPlayer
                             },
                             onRelease = { playerView ->
+                                playerView.setControllerVisibilityListener(null as PlayerView.ControllerVisibilityListener?)
                                 if (playerView.player === exoPlayer) playerView.player = null
                             }
                         )
+                    }
+                }
+                else -> {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(color = AmoledPalette.Accent)
+                    }
+                }
+            }
+        }
 
-                    }
-                }
-            } else {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    CircularProgressIndicator(color = AmoledPalette.Accent)
-                }
-            }
-        }
-        val active = currentItem
-        Row(
-            modifier = Modifier.align(Alignment.TopEnd).displayCutoutPadding().padding(16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (active?.mediaType == VaultMediaType.VIDEO && !previewFailed) {
-                AmoledCircleIconButton(onClick = {
-                    isFullscreenLandscape = !isFullscreenLandscape
-                    activity?.requestedOrientation = if (isFullscreenLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                }, size = 42.dp, containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-                    Icon(if (isFullscreenLandscape) Icons.Default.FullscreenExit else Icons.Default.Fullscreen,
-                        AppLanguage.text(context, "Toggle Fullscreen", "تبديل وضع ملء الشاشة"),
-                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
-                }
-            }
-            Box {
-                AmoledCircleIconButton(onClick = { showViewerMenu = true }, enabled = active != null, size = 42.dp,
-                    containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-                    Icon(Icons.Default.MoreVert, AppLanguage.text(context, "More actions", "المزيد من الإجراءات"),
-                        tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
-                }
-                DropdownMenu(expanded = showViewerMenu, onDismissRequest = { showViewerMenu = false },
-                    modifier = Modifier.background(AmoledPalette.Card).border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))) {
-                    active?.let { item ->
-                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "File details", "تفاصيل الملف"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.Info, null, tint = AmoledPalette.Accent) },
-                            onClick = { showViewerMenu = false; pausePlaybackIfNeeded(); infoItem = item })
-                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = AmoledPalette.Accent) },
-                            onClick = { showViewerMenu = false; pausePlaybackIfNeeded(); renameItem = item })
-                        if (!item.isTrashed && item.mediaType == VaultMediaType.PHOTO) DropdownMenuItem(
-                            text = { Text(AppLanguage.text(context, "Album cover", "غلاف الألبوم"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.Star, null, tint = if (item.isAlbumCover) AmoledPalette.PinAmber else AmoledPalette.TextPrimary) },
-                            onClick = { showViewerMenu = false; onToggleAlbumCover(item) })
-                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.DriveFileMove, null, tint = AmoledPalette.PinAmber) },
-                            onClick = { showViewerMenu = false; pausePlaybackIfNeeded(); moveFolderItem = item })
-                        DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), color = AmoledPalette.TextPrimary) },
-                            leadingIcon = { Icon(Icons.Default.Unarchive, null, tint = AmoledPalette.Accent) },
-                            onClick = { showViewerMenu = false; exitViewer(); onRestoreItemToDevice(item) })
-                        HorizontalDivider(color = AmoledPalette.Border, thickness = 1.dp)
-                        if (!item.isTrashed) DropdownMenuItem(text = { Text(AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), color = AmoledPalette.Danger) },
-                            leadingIcon = { Icon(Icons.Default.Delete, null, tint = AmoledPalette.Danger) },
-                            onClick = {
-                                showViewerMenu = false
-                                pausePlaybackIfNeeded()
-                                onMoveItemToTrash(item)
-                            })
-                        if (item.isTrashed) {
-                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), color = AmoledPalette.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.Restore, null, tint = AmoledPalette.Accent) },
-                                onClick = { showViewerMenu = false; pausePlaybackIfNeeded(); onRestoreItemFromTrash(item) })
-                            DropdownMenuItem(text = { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), color = AmoledPalette.Danger) },
-                                leadingIcon = { Icon(Icons.Default.DeleteForever, null, tint = AmoledPalette.Danger) },
-                                onClick = { showViewerMenu = false; pausePlaybackIfNeeded(); permanentDeleteItem = item })
-                        }
-                    }
-                }
-            }
-        }
-        if (currentItem?.mediaType == VaultMediaType.PHOTO && showPhotoControls && photoScale <= 1.01f) {
-            Surface(
-                modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(bottom = 16.dp),
-                shape = RoundedCornerShape(28.dp),
-                color = AmoledPalette.Chrome.copy(alpha = 0.84f),
-                border = BorderStroke(1.dp, AmoledPalette.Border)
-            ) {
-                Row(Modifier.padding(horizontal = 8.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                    AmoledCircleIconButton(onClick = { pausePlaybackIfNeeded(); infoItem = currentItem }, size = 38.dp) {
-                        Icon(Icons.Default.Info, AppLanguage.text(context, "File details", "تفاصيل الملف"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
-                    }
-                    AmoledCircleIconButton(onClick = { pausePlaybackIfNeeded(); renameItem = currentItem }, size = 38.dp) {
-                        Icon(Icons.Default.DriveFileRenameOutline, AppLanguage.text(context, "Rename", "إعادة تسمية"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
-                    }
-                    if (currentItem?.isTrashed == false) {
-                        AmoledCircleIconButton(onClick = { currentItem?.let(onToggleAlbumCover) }, size = 38.dp) {
-                            Icon(Icons.Default.Star, AppLanguage.text(context, "Album cover", "غلاف الألبوم"), tint = if (currentItem?.isAlbumCover == true) AmoledPalette.PinAmber else AmoledPalette.TextPrimary, modifier = Modifier.size(19.dp))
-                        }
-                        AmoledCircleIconButton(onClick = { pausePlaybackIfNeeded(); moveFolderItem = currentItem }, size = 38.dp) {
-                            Icon(Icons.Default.DriveFileMove, AppLanguage.text(context, "Move to folder", "نقل إلى مجلد"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(19.dp))
-                        }
-                    }
-                    AmoledCircleIconButton(onClick = { val item = currentItem ?: return@AmoledCircleIconButton; exitViewer(); onRestoreItemToDevice(item) }, size = 38.dp) {
-                        Icon(Icons.Default.Unarchive, AppLanguage.text(context, "Restore to device", "استعادة إلى الجهاز"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
-                    }
-                    if (currentItem?.isTrashed == false) {
-                        AmoledCircleIconButton(onClick = { currentItem?.let(onMoveItemToTrash) }, size = 38.dp,
-                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
-                            Icon(Icons.Default.Delete, AppLanguage.text(context, "Move to trash", "نقل إلى المحذوفات"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
-                        }
-                    } else {
-                        AmoledCircleIconButton(onClick = { currentItem?.let(onRestoreItemFromTrash) }, size = 38.dp) {
-                            Icon(Icons.Default.Restore, AppLanguage.text(context, "Restore to vault", "استعادة إلى الخزنة"), tint = AmoledPalette.Accent, modifier = Modifier.size(19.dp))
-                        }
-                        AmoledCircleIconButton(onClick = { permanentDeleteItem = currentItem }, size = 38.dp,
-                            containerColor = AmoledPalette.Danger.copy(alpha = 0.14f), borderColor = AmoledPalette.Danger.copy(alpha = 0.55f)) {
-                            Icon(Icons.Default.DeleteForever, AppLanguage.text(context, "Delete permanently", "حذف نهائيًا"), tint = AmoledPalette.Danger, modifier = Modifier.size(19.dp))
-                        }
-                    }
-                }
-            }
-        }
+        VaultMediaViewerTopBar(
+            context = context,
+            modifier = Modifier.align(Alignment.TopCenter),
+            visible = showTopChrome,
+            activeItem = currentItem,
+            pageCounterText = formatViewerPageCounter(pagerState.currentPage, items.size),
+            trashBadgeText = trashBadgeText,
+            isTrashUrgent = isTrashUrgent,
+            isVideo = isVideoActive,
+            previewFailed = previewFailed,
+            isFullscreenLandscape = isFullscreenLandscape,
+            showViewerMenu = showViewerMenu,
+            ltrIsolate = ::ltrIsolate,
+            onClose = { exitViewer() },
+            onToggleFullscreen = {
+                isFullscreenLandscape = !isFullscreenLandscape
+                activity?.requestedOrientation = if (isFullscreenLandscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            },
+            onViewerMenuChange = { showViewerMenu = it },
+            onOpenInfo = { pausePlaybackIfNeeded(); infoItem = it },
+            onOpenRename = { pausePlaybackIfNeeded(); renameItem = it },
+            onToggleAlbumCover = { onToggleAlbumCover(it) },
+            onOpenMoveFolder = { pausePlaybackIfNeeded(); moveFolderItem = it },
+            onRestoreToDevice = { exitViewer(); onRestoreItemToDevice(it) },
+            onMoveToTrash = { pausePlaybackIfNeeded(); onMoveItemToTrash(it) },
+            onRestoreFromTrash = { pausePlaybackIfNeeded(); onRestoreItemFromTrash(it) },
+            onPermanentDelete = { pausePlaybackIfNeeded(); permanentDeleteItem = it }
+        )
+        VaultPhotoBottomActionDock(
+            context = context,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            visible = showPhotoBottomDock,
+            currentItem = currentItem,
+            onOpenInfo = { pausePlaybackIfNeeded(); infoItem = it },
+            onOpenRename = { pausePlaybackIfNeeded(); renameItem = it },
+            onToggleAlbumCover = { onToggleAlbumCover(it) },
+            onOpenMoveFolder = { pausePlaybackIfNeeded(); moveFolderItem = it },
+            onRestoreToDevice = { exitViewer(); onRestoreItemToDevice(it) },
+            onMoveToTrash = { onMoveItemToTrash(it) },
+            onRestoreFromTrash = { onRestoreItemFromTrash(it) },
+            onPermanentDelete = { permanentDeleteItem = it }
+        )
+        VaultZoomResetPill(
+            context = context,
+            modifier = Modifier.align(Alignment.BottomCenter),
+            visible = currentItem?.mediaType == VaultMediaType.PHOTO && !previewFailed && photoScale > 1.05f,
+            zoomScale = photoScale,
+            ltrIsolate = ::ltrIsolate,
+            onResetZoom = { animatePhotoTransform(1f, 0f, 0f) }
+        )
         infoItem?.let { target ->
             val details = buildList {
                 if (target.mediaType == VaultMediaType.PHOTO && currentBitmap != null) {
@@ -2963,28 +3045,8 @@ fun InAppMediaPagerViewer(
                 onPermanentDeleteItem(target)
             })
         }
-        if (items.size > 1) {
-            Surface(
-                modifier = Modifier.align(Alignment.TopCenter).displayCutoutPadding().padding(top = 18.dp),
-                shape = RoundedCornerShape(50),
-                color = AmoledPalette.Chrome.copy(alpha = 0.82f),
-                border = BorderStroke(1.dp, AmoledPalette.Border)
-            ) {
-                Text(
-                    ltrIsolate("${(pagerState.currentPage + 1).coerceIn(1, items.size)} / ${items.size}"),
-                    color = AmoledPalette.TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
-                )
-            }
-        }
-        AmoledCircleIconButton(onClick = { exitViewer() }, size = 42.dp, modifier = Modifier.align(Alignment.TopStart).displayCutoutPadding().padding(16.dp), containerColor = AmoledPalette.Chrome.copy(alpha = 0.82f), borderColor = AmoledPalette.Border) {
-            Icon(Icons.Default.Close, AppLanguage.text(context, "Close", "إغلاق"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(22.dp))
-        }
     }
 }
-
 private class PdfDocumentHandle(
     val descriptor: ParcelFileDescriptor,
     val renderer: PdfRenderer,
