@@ -1328,6 +1328,7 @@ fun SecretVaultScreen(
             return
         }
     }
+
     val subFolders = remember(vaultFiles, currentMediaType, savedSubFolders) {
         val set = linkedSetOf(savedSubFolders.firstOrNull() ?: "General")
         set.addAll(savedSubFolders)
