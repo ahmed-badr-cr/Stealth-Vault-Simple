@@ -113,7 +113,7 @@ fun PublicNotesTopBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .drawBehind { drawRect(backgroundColor.value) }
+            .drawBehind { drawRect(backgroundColor) }
             .statusBarsPadding()
     ) {
         Row(
@@ -235,7 +235,7 @@ fun PublicNotesTopBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(0.5.dp)
-                .drawBehind { drawRect(dividerColor.value) }
+                .drawBehind { drawRect(dividerColor) }
         )
     }
 }
