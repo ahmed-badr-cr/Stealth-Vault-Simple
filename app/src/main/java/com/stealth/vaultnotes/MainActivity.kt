@@ -436,141 +436,45 @@ fun StealthNotesApp(
 
     // 1. شاشة الإعداد الأول (First Run) لتحديد الكلمة السرية
     if (isFirstRun) {
-        var newPasscode by remember { mutableStateOf("") }
-        var confirmPasscode by remember { mutableStateOf("") }
-        var showPass by remember { mutableStateOf(false) }
         var isSavingPasscode by remember { mutableStateOf(false) }
-        val confirmFocusRequester = remember { FocusRequester() }
 
-        fun submitSetupPasscode() {
-            if (isSavingPasscode) return
-            val cleanPass = newPasscode.trim()
-            val cleanConfirm = confirmPasscode.trim()
-            when {
-                cleanPass.isEmpty() -> Toast.makeText(context, AppLanguage.text(context, "Please enter a passcode.", "يرجى إدخال رمز المرور."), Toast.LENGTH_SHORT).show()
-                cleanPass != cleanConfirm -> Toast.makeText(context, AppLanguage.text(context, "Passcodes do not match.", "رمزا المرور غير متطابقين."), Toast.LENGTH_SHORT).show()
-                else -> {
-                    isSavingPasscode = true
-                    scope.launch {
-                        val saved = withContext(Dispatchers.IO) {
-                            try { SecurityCrypto.setPasscode(context, cleanPass); true } catch (_: Exception) { false }
-                        }
-                        if (saved) isFirstRun = false else {
-                            isSavingPasscode = false
-                            Toast.makeText(context, AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWideLayout = isWideScreenWidth(maxWidth)
+
+            FirstRunPasscodeSetupScreen(
+                context = context,
+                isWideLayout = isWideLayout,
+                currentLanguage = selectedLanguage,
+                isSavingPasscode = isSavingPasscode,
+                onSelectLanguage = { newLang ->
+                    if (newLang != AppLanguage.getLanguage(context)) {
+                        AppLanguage.setLanguage(context, newLang)
+                        Locale.setDefault(Locale.forLanguageTag(newLang))
+                        selectedLanguage = newLang
+                        onLanguageChanged(newLang)
+                    }
+                },
+                onSubmitPasscode = { cleanPass ->
+                    if (!isSavingPasscode && cleanPass.isNotEmpty()) {
+                        isSavingPasscode = true
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                try { SecurityCrypto.setPasscode(context, cleanPass); true } catch (_: Exception) { false }
+                            }
+                            if (saved) {
+                                isFirstRun = false
+                            } else {
+                                isSavingPasscode = false
+                                Toast.makeText(
+                                    context,
+                                    AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        Surface(modifier = Modifier.fillMaxSize(), color = AmoledPalette.Canvas) {
-            Column(
-                modifier = Modifier.fillMaxSize()
-                    .statusBarsPadding()
-                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 28.dp, vertical = 36.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(104.dp)
-                        .background(AmoledPalette.AccentMuted, RoundedCornerShape(32.dp))
-                        .border(1.dp, AmoledPalette.Border, RoundedCornerShape(32.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.EditNote, contentDescription = null, tint = AmoledPalette.Accent, modifier = Modifier.size(58.dp))
-                }
-                Spacer(Modifier.height(30.dp))
-                Text(
-                    AppLanguage.text(context, "Welcome to Notes Pro", "مرحبًا بك في Notes Pro"),
-                    color = AmoledPalette.TextPrimary,
-                    fontSize = 27.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    AppLanguage.text(context, "To secure your workspace, set your secret passcode now (letters, numbers, or symbols). Type it in the Search bar anytime to open your private vault.", "لتأمين مساحة العمل، أنشئ رمز المرور السري الآن (حروف أو أرقام أو رموز). اكتب الرمز في شريط البحث في أي وقت لفتح خزنتك الخاصة."),
-                    color = AmoledPalette.TextSecondary,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(32.dp))
-                OutlinedTextField(
-                    value = newPasscode,
-                    onValueChange = { newPasscode = it },
-                    label = { Text(AppLanguage.text(context, "Secret passcode", "رمز المرور السري")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { confirmFocusRequester.requestFocus() }),
-                    trailingIcon = {
-                        IconButton(onClick = { showPass = !showPass }) {
-                            Icon(
-                                if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = AppLanguage.text(context, "Toggle visibility", "إظهار أو إخفاء رمز المرور"),
-                                tint = AmoledPalette.TextSecondary
-                            )
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AmoledPalette.CardElevated,
-                        unfocusedContainerColor = AmoledPalette.CardElevated,
-                        focusedBorderColor = AmoledPalette.Accent,
-                        unfocusedBorderColor = AmoledPalette.Border,
-                        focusedTextColor = AmoledPalette.TextPrimary,
-                        unfocusedTextColor = AmoledPalette.TextPrimary,
-                        focusedLabelColor = AmoledPalette.Accent,
-                        unfocusedLabelColor = AmoledPalette.TextSecondary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(14.dp))
-                OutlinedTextField(
-                    value = confirmPasscode,
-                    onValueChange = { confirmPasscode = it },
-                    label = { Text(AppLanguage.text(context, "Confirm passcode", "تأكيد رمز المرور")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); submitSetupPasscode() }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AmoledPalette.CardElevated,
-                        unfocusedContainerColor = AmoledPalette.CardElevated,
-                        focusedBorderColor = AmoledPalette.Accent,
-                        unfocusedBorderColor = AmoledPalette.Border,
-                        focusedTextColor = AmoledPalette.TextPrimary,
-                        unfocusedTextColor = AmoledPalette.TextPrimary,
-                        focusedLabelColor = AmoledPalette.Accent,
-                        unfocusedLabelColor = AmoledPalette.TextSecondary
-                    ),
-                    modifier = Modifier.fillMaxWidth().focusRequester(confirmFocusRequester)
-                )
-                Spacer(Modifier.height(26.dp))
-                Button(
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AmoledPalette.Accent,
-                        contentColor = AmoledPalette.OnAccent,
-                        disabledContainerColor = AmoledPalette.AccentMuted,
-                        disabledContentColor = AmoledPalette.Accent
-                    ),
-                    onClick = { submitSetupPasscode() },
-                    enabled = !isSavingPasscode
-                ) {
-                    if (isSavingPasscode) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp)
-                    } else {
-                        Text(AppLanguage.text(context, "Get started", "ابدأ الآن"), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    }
-                }
-            }
+            )
         }
         return
     }
