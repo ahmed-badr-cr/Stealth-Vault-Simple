@@ -76,7 +76,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.animation.animateColorAsState
 import kotlinx.coroutines.flow.collectLatest
-import androidx.compose.animation.core.Animatable
 
 @Composable
 fun PublicNotesTopBar(
@@ -94,13 +93,19 @@ fun PublicNotesTopBar(
     onExportJson: () -> Unit,
     onImportJson: () -> Unit
 ) {
-    val backgroundColor = remember { Animatable(AmoledPalette.Canvas) }
-    val dividerColor = remember { Animatable(Color.Transparent) }
+    val isScrolled = remember { androidx.compose.runtime.mutableStateOf(isScrolledProvider()) }
+    val backgroundColor by animateColorAsState(
+        if (isScrolled.value) AmoledPalette.Chrome else AmoledPalette.Canvas,
+        label = "publicNotesTopBarBackground"
+    )
+    val dividerColor by animateColorAsState(
+        if (isScrolled.value) AmoledPalette.BorderSubtle else Color.Transparent,
+        label = "publicNotesTopBarDivider"
+    )
     val currentIsScrolledProvider = rememberUpdatedState(isScrolledProvider)
     LaunchedEffect(Unit) {
         snapshotFlow { currentIsScrolledProvider.value() }.collectLatest { scrolled ->
-            backgroundColor.animateTo(if (scrolled) AmoledPalette.Chrome else AmoledPalette.Canvas)
-            dividerColor.animateTo(if (scrolled) AmoledPalette.BorderSubtle else Color.Transparent)
+            isScrolled.value = scrolled
         }
     }
     val isArabic = AppLanguage.getLanguage(context) == AppLanguage.ARABIC
