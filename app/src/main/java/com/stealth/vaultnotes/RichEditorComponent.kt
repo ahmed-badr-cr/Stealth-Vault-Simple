@@ -3130,6 +3130,7 @@ fun NoteEditorScreen(
                                                         selection.removeAllRanges();
                                                         selection.addRange(replaceRange);
                                                         if (applyRichHtmlPaste(pending.html)) {
+                                                            updateEmptyState();
                                                             return;
                                                         }
                                                     }
@@ -3140,6 +3141,7 @@ fun NoteEditorScreen(
                                     pendingFontSize = null;
                                     saveCurrentSelection();
                                     notifyEditorChanged(true);
+                                    updateEmptyState();
                                     scheduleFormattingSync(120);
                                 });
 
@@ -3149,7 +3151,14 @@ fun NoteEditorScreen(
                                         !checkbox.closest(".todo-item") || !editor.contains(checkbox)) return;
                                     syncTodoTask(checkbox.closest(".todo-item"));
                                     notifyEditorChanged();
+                                    updateEmptyState();
                                 });
+
+                                if (typeof MutationObserver !== 'undefined') {
+                                    new MutationObserver(function() {
+                                        updateEmptyState();
+                                    }).observe(editor, { childList: true });
+                                }
 
                                 let lastTodoActionAt = 0;
                                 function handleTodoEnter(event) {
@@ -3314,93 +3323,34 @@ fun NoteEditorScreen(
         }
     }
 
-    // نافذة اختيار مصدر الصورة (معرض الصور أو التقاط صورة بالكاميرا)
     if (showImageSourceDialog) {
-        AlertDialog(
-            onDismissRequest = { showImageSourceDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Insert Image", "إدراج صورة"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, AmoledPalette.Border),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated),
-                        onClick = {
-                            showImageSourceDialog = false
-                            onPickerStateChange(true)
-                            runCatching { galleryImageLauncher.launch(arrayOf("image/*")) }.onFailure {
-                                onPickerStateChange(false)
-                                Toast.makeText(context, AppLanguage.text(context, "Could not open image picker.", "تعذّر فتح معرض الصور."), Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    ) {
-                        Icon(Icons.Default.PhotoLibrary, contentDescription = null, tint = AmoledPalette.Success)
-                        Spacer(Modifier.width(10.dp))
-                        Text(AppLanguage.text(context, "Choose from Gallery", "اختيار من المعرض"), color = AmoledPalette.TextPrimary)
-                    }
-                    Button(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(14.dp),
-                        border = BorderStroke(1.dp, AmoledPalette.Border),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated),
-                        onClick = {
-                            showImageSourceDialog = false
-                            onPickerStateChange(true)
-                            runCatching { cameraImageLauncher.launch(null) }.onFailure {
-                                onPickerStateChange(false)
-                                Toast.makeText(context, AppLanguage.text(context, "No camera app available.", "لا يوجد تطبيق كاميرا متاح."), Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    ) {
-                        Icon(Icons.Default.PhotoCamera, contentDescription = null, tint = AmoledPalette.Accent)
-                        Spacer(Modifier.width(10.dp))
-                        Text(AppLanguage.text(context, "Take a New Photo", "التقاط صورة جديدة"), color = AmoledPalette.TextPrimary)
-                    }
+        EditorImageSourceDialog(
+            context = context,
+            onDismiss = { showImageSourceDialog = false },
+            onChooseGallery = {
+                showImageSourceDialog = false
+                onPickerStateChange(true)
+                runCatching { galleryImageLauncher.launch(arrayOf("image/*")) }.onFailure {
+                    onPickerStateChange(false)
+                    Toast.makeText(context, AppLanguage.text(context, "Could not open image picker.", "تعذّر فتح معرض الصور."), Toast.LENGTH_SHORT).show()
                 }
             },
-            confirmButton = {
-                TextButton(onClick = { showImageSourceDialog = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextMuted)
+            onTakePhoto = {
+                showImageSourceDialog = false
+                onPickerStateChange(true)
+                runCatching { cameraImageLauncher.launch(null) }.onFailure {
+                    onPickerStateChange(false)
+                    Toast.makeText(context, AppLanguage.text(context, "No camera app available.", "لا يوجد تطبيق كاميرا متاح."), Toast.LENGTH_SHORT).show()
                 }
             }
         )
     }
-
 
     if (showPrivatePdfWarning) {
-        AlertDialog(
-            onDismissRequest = { showPrivatePdfWarning = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = {
-                Text(AppLanguage.text(context, "Export private note?", "تصدير الملاحظة الخاصة؟"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Text(
-                    AppLanguage.text(context, "The PDF will be created outside the encrypted vault and will not be protected by the app passcode. Continue only if you want an external copy of this note.", "سيتم إنشاء ملف PDF خارج الخزنة المشفّرة، ولن يكون محميًا برمز مرور التطبيق. تابع فقط إذا كنت تريد نسخة خارجية من هذه الملاحظة."),
-                    color = AmoledPalette.TextSecondary
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = { showPrivatePdfWarning = false; launchPdfExport() },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                ) {
-                    Text(AppLanguage.text(context, "Continue", "متابعة"), color = AmoledPalette.OnAccent, fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showPrivatePdfWarning = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
-                }
-            }
+        EditorPrivatePdfWarningDialog(
+            context = context,
+            onDismiss = { showPrivatePdfWarning = false },
+            onConfirmExport = { showPrivatePdfWarning = false; launchPdfExport() }
         )
     }
-
 }
