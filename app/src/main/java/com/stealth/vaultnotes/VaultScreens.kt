@@ -1716,124 +1716,70 @@ fun SecretVaultScreen(
 
     if (pendingPermanentDeleteFiles.isNotEmpty()) {
         val files = pendingPermanentDeleteFiles
-        AlertDialog(
-            onDismissRequest = { pendingPermanentDeleteFiles = emptyList() },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(if (files.size == 1) AppLanguage.text(context, "Permanently delete '${files.first().originalName}'? This cannot be undone.", "هل تريد حذف '${files.first().originalName}' نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.") else AppLanguage.text(context, "Permanently delete ${files.size} file(s)? This cannot be undone.", "هل تريد حذف ${files.size} ملفًا نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(onClick = {
-                    val targets = pendingPermanentDeleteFiles
-                    pendingPermanentDeleteFiles = emptyList()
-                    scope.launch {
-                        val targetIds = targets.map { it.id }.toSet()
-                        val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.id in targetIds } }
-                        if (saved) {
-                            selectedIds.removeAll(targetIds)
-                            targetIds.forEach { VaultThumbnailCache.evictItem(it) }
-                            val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
-                            if (failures > 0) {
-                                CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
-                                Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
-                            } else Toast.makeText(context, AppLanguage.text(context, "File(s) permanently deleted.", "تم حذف الملفات نهائيًا."), Toast.LENGTH_SHORT).show()
-                        } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file(s).", "تعذّر حذف الملفات."), Toast.LENGTH_LONG).show()
-                    }
-                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
-                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Delete permanently?", "حذف نهائي؟"),
+            message = if (files.size == 1) AppLanguage.text(context, "Permanently delete '${files.first().originalName}'? This cannot be undone.", "هل تريد حذف '${files.first().originalName}' نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.") else AppLanguage.text(context, "Permanently delete ${files.size} file(s)? This cannot be undone.", "هل تريد حذف ${files.size} ملفًا نهائيًا؟ لا يمكن التراجع عن هذا الإجراء."),
+            confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائي"),
+            highlightText = if (files.size == 1) files.first().originalName else AppLanguage.text(context, "${files.size} file(s)", "${files.size} ملفًا"),
+            onDismiss = { pendingPermanentDeleteFiles = emptyList() },
+            onConfirm = {
+                val targets = pendingPermanentDeleteFiles
+                pendingPermanentDeleteFiles = emptyList()
+                scope.launch {
+                    val targetIds = targets.map { it.id }.toSet()
+                    val saved = saveVaultFilesMutation { latest -> latest.filterNot { it.id in targetIds } }
+                    if (saved) {
+                        selectedIds.removeAll(targetIds)
+                        targetIds.forEach { VaultThumbnailCache.evictItem(it) }
+                        val failures = withContext(Dispatchers.IO) { targets.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
+                        if (failures > 0) {
+                            CrashReportManager.recordEvent(context, "Vault permanent-delete cleanup failed for $failures item(s)")
+                            Toast.makeText(context, AppLanguage.text(context, "$failures file(s) were removed from the vault index but could not be physically deleted.", "تمت إزالة $failures ملفًا من فهرس الخزنة، لكن تعذّر حذفها فعليًا."), Toast.LENGTH_LONG).show()
+                        } else Toast.makeText(context, AppLanguage.text(context, "File(s) permanently deleted.", "تم حذف الملفات نهائيًا."), Toast.LENGTH_SHORT).show()
+                    } else Toast.makeText(context, AppLanguage.text(context, "Could not delete file(s).", "تعذّر حذف الملفات."), Toast.LENGTH_LONG).show()
                 }
-            },
-            dismissButton = { TextButton(onClick = { pendingPermanentDeleteFiles = emptyList() }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+            }
         )
     }
 
     if (pendingPermanentDeleteSecretNote != null) {
-        AlertDialog(
-            onDismissRequest = { pendingPermanentDeleteSecretNote = null },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Delete private note permanently?", "حذف الملاحظة الخاصة نهائيًا؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(AppLanguage.text(context, "This private note will be permanently deleted and cannot be recovered.", "سيتم حذف هذه الملاحظة الخاصة نهائيًا ولن يمكن استعادتها."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(onClick = {
-                    val target = pendingPermanentDeleteSecretNote!!
-                    pendingPermanentDeleteSecretNote = null
-                    scope.launch {
-                        val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.id == target.id } }
-                        if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private note permanently deleted.", "تم حذف الملاحظة الخاصة نهائيًا."), Toast.LENGTH_SHORT).show() }
-                        else Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
-                    }
-                }, shape = RoundedCornerShape(50), colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent)) {
-                    Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"))
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Delete private note permanently?", "حذف الملاحظة الخاصة نهائيًا؟"),
+            message = AppLanguage.text(context, "This private note will be permanently deleted and cannot be recovered.", "سيتم حذف هذه الملاحظة الخاصة نهائيًا ولن يمكن استعادتها."),
+            confirmLabel = AppLanguage.text(context, "Delete permanently", "حذف نهائي"),
+            highlightText = pendingPermanentDeleteSecretNote?.title?.takeIf { it.isNotBlank() },
+            onDismiss = { pendingPermanentDeleteSecretNote = null },
+            onConfirm = {
+                val target = pendingPermanentDeleteSecretNote!!
+                pendingPermanentDeleteSecretNote = null
+                scope.launch {
+                    val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.id == target.id } }
+                    if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private note permanently deleted.", "تم حذف الملاحظة الخاصة نهائيًا."), Toast.LENGTH_SHORT).show() }
+                    else Toast.makeText(context, AppLanguage.text(context, "Could not delete hidden note.", "تعذّر حذف الملاحظة المخفية."), Toast.LENGTH_LONG).show()
                 }
-            },
-            dismissButton = { TextButton(onClick = { pendingPermanentDeleteSecretNote = null }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) } }
+            }
         )
     }
 
     if (showChangePasscodeDialog) {
-        AlertDialog(
-            onDismissRequest = { if (!isUpdatingPasscode) resetChangePasscodeDialog() },
-            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Change passcode", "تغيير رمز المرور"), color = AmoledPalette.TextPrimary) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = currentPass, onValueChange = { currentPass = it },
-                        modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "Current passcode", "رمز المرور الحالي")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                        keyboardActions = KeyboardActions(onNext = { newPassFocus.requestFocus() }),
-                        trailingIcon = {
-                            IconButton(onClick = { showPass = !showPass }) {
-                                Icon(if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                    contentDescription = AppLanguage.text(context, "Toggle passcode visibility", "إظهار أو إخفاء رمز المرور"),
-                                    tint = AmoledPalette.TextSecondary)
-                            }
-                        },
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = newPass, onValueChange = { newPass = it },
-                        modifier = Modifier.fillMaxWidth().focusRequester(newPassFocus), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "New passcode", "رمز المرور الجديد")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                        keyboardActions = KeyboardActions(onNext = { confirmPassFocus.requestFocus() }),
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = confirmPass, onValueChange = { confirmPass = it },
-                        modifier = Modifier.fillMaxWidth().focusRequester(confirmPassFocus), shape = RoundedCornerShape(14.dp), singleLine = true,
-                        label = { Text(AppLanguage.text(context, "Confirm new passcode", "تأكيد رمز المرور الجديد")) },
-                        visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); submitPasscodeChange() }),
-                        colors = amoledOutlinedTextFieldColors()
-                    )
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = { submitPasscodeChange() },
-                    enabled = !isUpdatingPasscode, shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent, disabledContainerColor = AmoledPalette.AccentMuted, disabledContentColor = AmoledPalette.Accent)
-                ) {
-                    if (isUpdatingPasscode) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                    }
-                    Text(AppLanguage.text(context, "Update", "تحديث"), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { if (!isUpdatingPasscode) resetChangePasscodeDialog() }, enabled = !isUpdatingPasscode) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
-                }
-            }
+        VaultChangePasscodeDialog(
+            context = context,
+            currentPass = currentPass,
+            newPass = newPass,
+            confirmPass = confirmPass,
+            showPass = showPass,
+            isUpdating = isUpdatingPasscode,
+            currentPassError = currentPassError,
+            newPassError = newPassError,
+            confirmPassError = confirmPassError,
+            onCurrentPassChange = { currentPass = it; currentPassError = null },
+            onNewPassChange = { newPass = it; newPassError = null; confirmPassError = null },
+            onConfirmPassChange = { confirmPass = it; confirmPassError = null },
+            onToggleShowPass = { showPass = !showPass },
+            onDismiss = { if (!isUpdatingPasscode) resetChangePasscodeDialog() },
+            onSubmit = { submitPasscodeChange() }
         )
     }
 
@@ -1851,94 +1797,43 @@ fun SecretVaultScreen(
             diagnosticStorageLocation = report.third
             isDiagnosticsLoading = false
         }
-        AlertDialog(
-            onDismissRequest = { showDiagnosticsDialog = false },
-            shape = AmoledDialogShape, containerColor = AmoledPalette.Card, tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Diagnostics", "التشخيص"), color = AmoledPalette.TextPrimary) },
-            text = {
-                when {
-                    isDiagnosticsLoading -> Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment = Alignment.Center) {
-                        CircularProgressIndicator(color = AmoledPalette.Accent, modifier = Modifier.size(24.dp))
-                    }
-                    diagnosticReportText.isNotBlank() -> Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(diagnosticReportFileName, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        Text(diagnosticStorageLocation, color = AmoledPalette.TextMuted, fontSize = 11.sp)
-                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-                            SelectionContainer {
-                                Box(Modifier.fillMaxWidth().heightIn(max = 300.dp).clip(RoundedCornerShape(12.dp))
-                                    .background(AmoledPalette.CardElevated).border(1.dp, AmoledPalette.Border, RoundedCornerShape(12.dp))
-                                    .verticalScroll(rememberScrollState()).padding(10.dp)) {
-                                    Text(diagnosticReportText, color = AmoledPalette.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                }
-                            }
-                        }
-                    }
-                    else -> Text(AppLanguage.text(context, "No diagnostic reports recorded yet.", "لا توجد تقارير تشخيص مسجّلة بعد."),
-                        color = AmoledPalette.TextSecondary)
+        AmoledDiagnosticsDialog(
+            context = context,
+            isLoading = isDiagnosticsLoading,
+            reportText = diagnosticReportText,
+            reportFileName = diagnosticReportFileName,
+            storageLocation = diagnosticStorageLocation,
+            onCopyReport = {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                if (clipboard != null) {
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostics", diagnosticReportText))
+                    Toast.makeText(context, AppLanguage.text(context, "Diagnostic report copied.", "تم نسخ تقرير التشخيص."), Toast.LENGTH_SHORT).show()
                 }
             },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (!isDiagnosticsLoading && diagnosticReportText.isNotBlank()) {
-                    Button(onClick = {
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                        if (clipboard != null) {
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostics", diagnosticReportText))
-                            Toast.makeText(context, AppLanguage.text(context, "Diagnostic report copied.", "تم نسخ تقرير التشخيص."), Toast.LENGTH_SHORT).show()
-                        }
-                    }, shape = RoundedCornerShape(50),
-                        colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)) {
-                        Text(AppLanguage.text(context, "Copy", "نسخ"), fontWeight = FontWeight.Bold)
-                    }
-                }
-                if (!isDiagnosticsLoading && diagnosticReportText.isNotBlank()) TextButton(onClick = { scope.launch { withContext(Dispatchers.IO) { CrashReportManager.clearReports(context) }; diagnosticReportText = ""; diagnosticReportFileName = ""; Toast.makeText(context, AppLanguage.text(context, "Diagnostic reports cleared.", "تم مسح تقارير التشخيص."), Toast.LENGTH_SHORT).show() } }) { Text(AppLanguage.text(context, "Clear", "مسح"), color = AmoledPalette.Danger) }
-                }
+            onClearReports = {
+                scope.launch { withContext(Dispatchers.IO) { CrashReportManager.clearReports(context) }; diagnosticReportText = ""; diagnosticReportFileName = ""; Toast.makeText(context, AppLanguage.text(context, "Diagnostic reports cleared.", "تم مسح تقارير التشخيص."), Toast.LENGTH_SHORT).show() }
             },
-            dismissButton = {
-                TextButton(onClick = { showDiagnosticsDialog = false }) {
-                    Text(AppLanguage.text(context, "Close", "إغلاق"), color = AmoledPalette.TextSecondary)
-                }
-            }
+            onDismiss = { showDiagnosticsDialog = false }
         )
     }
 
     if (showRenameFolderDialog) {
-        var renamedFolder by remember(folderBeingRenamed) { mutableStateOf(folderBeingRenamed) }
-        AlertDialog(
-            onDismissRequest = { if (!isFolderMutating) showRenameFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"), color = AmoledPalette.TextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = renamedFolder,
-                    onValueChange = { renamedFolder = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    singleLine = true,
-                    placeholder = { Text(AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد...")) },
-                    colors = amoledOutlinedTextFieldColors()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !isFolderMutating,
-                    onClick = {
-                    if (isLoadingVault || hasVaultReadError || isFolderMutating) return@Button
+        AmoledFolderNameDialog(
+            context = context,
+            title = AppLanguage.text(context, "Rename folder", "إعادة تسمية المجلد"),
+            placeholder = AppLanguage.text(context, "New folder name...", "اسم المجلد الجديد..."),
+            confirmLabel = AppLanguage.text(context, "Rename", "إعادة تسمية"),
+            initialName = folderBeingRenamed,
+            existingFolders = subFolders,
+            currentFolderName = folderBeingRenamed,
+            isMutating = isFolderMutating,
+            onDismiss = { if (!isFolderMutating) showRenameFolderDialog = false },
+            onSubmit = { newName ->
+                if (!isLoadingVault && !hasVaultReadError && !isFolderMutating) {
                     val targetMediaType = currentMediaType
                     val oldFolderName = folderBeingRenamed
-                    val newName = renamedFolder.trim()
                     if (oldFolderName == "General") {
                         Toast.makeText(context, AppLanguage.text(context, "The General folder cannot be renamed.", "لا يمكن إعادة تسمية المجلد العام."), Toast.LENGTH_SHORT).show()
-                    } else if (isReservedGeneralFolderName(newName)) {
-                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
-                    } else if (newName.isBlank() || newName.length > 40 || newName.any { it == '/' || it == '\\' }) {
-                        Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
-                    } else if (newName.equals(oldFolderName, ignoreCase = true)) {
-                        showRenameFolderDialog = false
-                    } else if (subFolders.any { it.equals(newName, ignoreCase = true) }) {
-                        Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
                     } else {
                         val foldersSnapshot = savedSubFolders.toList()
                         val updatedFolders = foldersSnapshot.map { if (it == oldFolderName) newName else it }
@@ -1962,110 +1857,62 @@ fun SecretVaultScreen(
                             }
                         }
                     }
-                },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                ) { Text(AppLanguage.text(context, "Rename", "إعادة تسمية"), fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(enabled = !isFolderMutating, onClick = { showRenameFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                }
             }
         )
     }
 
     if (showNewFolderDialog) {
-        var folderName by remember { mutableStateOf("") }
-        AlertDialog(
-            onDismissRequest = { if (!isFolderMutating) showNewFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Create Subfolder / Album", "إنشاء مجلد فرعي / ألبوم"), color = AmoledPalette.TextPrimary) },
-            text = {
-                OutlinedTextField(
-                    value = folderName,
-                    onValueChange = { folderName = it },
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(14.dp),
-                    placeholder = { Text(AppLanguage.text(context, "Folder or album name...", "اسم المجلد أو الألبوم...")) },
-                    singleLine = true,
-                    colors = amoledOutlinedTextFieldColors()
-                )
-            },
-            confirmButton = {
-                Button(
-                    enabled = !isFolderMutating,
-                    onClick = {
-                    if (isLoadingVault || hasVaultReadError || isFolderMutating) return@Button
+        AmoledFolderNameDialog(
+            context = context,
+            title = AppLanguage.text(context, "Create Subfolder / Album", "إنشاء مجلد فرعي / ألبوم"),
+            placeholder = AppLanguage.text(context, "Folder or album name...", "اسم المجلد أو الألبوم..."),
+            confirmLabel = AppLanguage.text(context, "Create", "إنشاء"),
+            initialName = "",
+            existingFolders = subFolders,
+            currentFolderName = null,
+            isMutating = isFolderMutating,
+            onDismiss = { if (!isFolderMutating) showNewFolderDialog = false },
+            onSubmit = { name ->
+                if (!isLoadingVault && !hasVaultReadError && !isFolderMutating) {
                     val targetMediaType = currentMediaType
-                    val name = folderName.trim()
-                    if (isReservedGeneralFolderName(name)) {
-                        Toast.makeText(context, AppLanguage.text(context, "This folder name is reserved.", "اسم هذا المجلد محجوز."), Toast.LENGTH_SHORT).show()
-                    } else if (name.isNotBlank() && name.length <= 40 && name.none { it == '/' || it == '\\' }) {
-                        if (subFolders.any { it.equals(name, ignoreCase = true) }) {
-                            Toast.makeText(context, AppLanguage.text(context, "A folder with this name already exists.", "يوجد مجلد بهذا الاسم بالفعل."), Toast.LENGTH_SHORT).show()
-                        } else {
-                            val updatedFolders = (savedSubFolders.toList() + name).distinct()
-                            isFolderMutating = true
-                            scope.launch {
-                                try {
-                                    val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
-                                    if (saved) { if (currentTab in 0..2 && currentMediaType == targetMediaType) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }; showNewFolderDialog = false }
-                                    else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
-                                } finally {
-                                    isFolderMutating = false
-                                }
-                            }
+                    val updatedFolders = (savedSubFolders.toList() + name).distinct()
+                    isFolderMutating = true
+                    scope.launch {
+                        try {
+                            val saved = withContext(Dispatchers.IO) { StorageRepository.saveVaultFolders(context, targetMediaType, updatedFolders, vaultMode) }
+                            if (saved) { if (currentTab in 0..2 && currentMediaType == targetMediaType) { savedSubFolders = updatedFolders.toMutableList(); currentSubFolder = name }; showNewFolderDialog = false }
+                            else Toast.makeText(context, AppLanguage.text(context, "Could not save folder.", "تعذّر حفظ المجلد."), Toast.LENGTH_LONG).show()
+                        } finally {
+                            isFolderMutating = false
                         }
-                    } else Toast.makeText(context, AppLanguage.text(context, "Folder name is invalid (1–40 characters).", "اسم المجلد غير صالح (من 1 إلى 40 حرفًا)."), Toast.LENGTH_SHORT).show()
-                },
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent)
-                ) { Text(AppLanguage.text(context, "Create", "إنشاء"), fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(enabled = !isFolderMutating, onClick = { showNewFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                    }
+                }
             }
         )
     }
 
     if (showMoveFolderDialog) {
-        AlertDialog(
-            onDismissRequest = { showMoveFolderDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Move ${selectedIds.size} file(s) to folder", "نقل ${selectedIds.size} ملفًا إلى مجلد"), color = AmoledPalette.TextPrimary) },
-            text = {
-                Column(
-                    modifier = Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    subFolders.forEach { targetFolder ->
-                        TextButton(
-                            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(AmoledPalette.CardElevated),
-                            onClick = {
-                                val selectedSnapshot = selectedIds.toSet()
-                                scope.launch {
-                                    val saved = saveVaultFilesMutation { latest -> latest.map { if (it.id in selectedSnapshot) it.copy(subFolder = targetFolder, isAlbumCover = false) else it } }
-                                    if (saved) {
-                                        selectedIds.clear()
-                                        currentSubFolder = targetFolder
-                                        Toast.makeText(context, AppLanguage.text(context, "Moved to '${displayFolderName(context, targetFolder)}'", "تم النقل إلى '${displayFolderName(context, targetFolder)}'"), Toast.LENGTH_SHORT).show()
-                                    } else Toast.makeText(context, AppLanguage.text(context, "Could not move files to folder.", "تعذّر نقل الملفات إلى المجلد."), Toast.LENGTH_LONG).show()
-                                }
-                                showMoveFolderDialog = false
-                            }
-                        ) {
-                            Icon(Icons.Default.Folder, contentDescription = null, tint = AmoledPalette.Accent)
-                            Spacer(Modifier.width(8.dp))
-                            Text(displayFolderName(context, targetFolder), color = AmoledPalette.TextPrimary, modifier = Modifier.weight(1f))
-                        }
-                    }
+        val moveFolderCounts = remember(vaultFiles, currentMediaType) { computeVaultFolderCounts(vaultFiles, currentMediaType) }
+        AmoledMoveToFolderDialog(
+            context = context,
+            title = AppLanguage.text(context, "Move ${selectedIds.size} file(s) to folder", "نقل ${selectedIds.size} ملفًا إلى مجلد"),
+            subFolders = subFolders,
+            currentFolder = null,
+            folderCounts = moveFolderCounts,
+            folderDisplayName = { displayFolderName(context, it) },
+            onDismiss = { showMoveFolderDialog = false },
+            onSelectFolder = { targetFolder ->
+                val selectedSnapshot = selectedIds.toSet()
+                scope.launch {
+                    val saved = saveVaultFilesMutation { latest -> latest.map { if (it.id in selectedSnapshot) it.copy(subFolder = targetFolder, isAlbumCover = false) else it } }
+                    if (saved) {
+                        selectedIds.clear()
+                        currentSubFolder = targetFolder
+                        Toast.makeText(context, AppLanguage.text(context, "Moved to '${displayFolderName(context, targetFolder)}'", "تم النقل إلى '${displayFolderName(context, targetFolder)}'"), Toast.LENGTH_SHORT).show()
+                    } else Toast.makeText(context, AppLanguage.text(context, "Could not move files to folder.", "تعذّر نقل الملفات إلى المجلد."), Toast.LENGTH_LONG).show()
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showMoveFolderDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                showMoveFolderDialog = false
             }
         )
     }
@@ -2097,50 +1944,40 @@ fun SecretVaultScreen(
         )
     }
     if (showEmptyTrashDialog) {
-        AlertDialog(
-            onDismissRequest = { showEmptyTrashDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"), color = AmoledPalette.TextPrimary) },
-            text = { Text(AppLanguage.text(context, "All items in this trash view will be permanently erased.", "سيتم حذف جميع العناصر في سلة المحذوفات هذه نهائيًا."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
-                    onClick = {
-                        if (currentTab == 3 && showSecretTrash) {
-                            scope.launch {
-                                val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.isTrashed } }
-                                if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show() }
-                                else Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
-                            }
-                        } else if (currentTab == 4) {
-                            scope.launch {
-                                var removedTrashedFiles = emptyList<VaultFileItem>()
-                                val saved = saveVaultFilesMutation { latest ->
-                                    removedTrashedFiles = latest.filter { it.isTrashed }
-                                    latest.filterNot { it.isTrashed }
-                                }
-                                if (saved) {
-                                    val removedIds = removedTrashedFiles.map { it.id }.toSet()
-                                    selectedIds.removeAll(removedIds)
-                                    removedIds.forEach { VaultThumbnailCache.evictItem(it) }
-                                    val cleanupFailures = withContext(Dispatchers.IO) { removedTrashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
-                                    if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
-                                    else {
-                                        CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
-                                        Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
-                                    }
-                                } else Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
-                            }
-                        }
-                        showEmptyTrashDialog = false
+        AmoledDestructiveConfirmDialog(
+            context = context,
+            title = AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"),
+            message = AppLanguage.text(context, "All items in this trash view will be permanently erased.", "سيتم حذف جميع العناصر في سلة المحذوفات هذه نهائيًا."),
+            confirmLabel = AppLanguage.text(context, "Delete All", "حذف الكل"),
+            onDismiss = { showEmptyTrashDialog = false },
+            onConfirm = {
+                if (currentTab == 3 && showSecretTrash) {
+                    scope.launch {
+                        val saved = saveSecretNotesMutation { latest -> latest.filterNot { it.isTrashed } }
+                        if (saved) { Toast.makeText(context, AppLanguage.text(context, "Private notes trash emptied.", "تم إفراغ محذوفات الملاحظات الخاصة."), Toast.LENGTH_SHORT).show() }
+                        else Toast.makeText(context, AppLanguage.text(context, "Could not empty private notes trash. Your notes were kept.", "تعذّر إفراغ محذوفات الملاحظات الخاصة. تم الاحتفاظ بملاحظاتك."), Toast.LENGTH_LONG).show()
                     }
-                ) { Text(AppLanguage.text(context, "Delete All", "حذف الكل"), color = AmoledPalette.OnAccent, fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEmptyTrashDialog = false }) { Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary) }
+                } else if (currentTab == 4) {
+                    scope.launch {
+                        var removedTrashedFiles = emptyList<VaultFileItem>()
+                        val saved = saveVaultFilesMutation { latest ->
+                            removedTrashedFiles = latest.filter { it.isTrashed }
+                            latest.filterNot { it.isTrashed }
+                        }
+                        if (saved) {
+                            val removedIds = removedTrashedFiles.map { it.id }.toSet()
+                            selectedIds.removeAll(removedIds)
+                            removedIds.forEach { VaultThumbnailCache.evictItem(it) }
+                            val cleanupFailures = withContext(Dispatchers.IO) { removedTrashedFiles.count { !deleteSafeVaultBlob(context, it.encryptedFileName, vaultMode) } }
+                            if (cleanupFailures == 0) Toast.makeText(context, AppLanguage.text(context, "Vault trash emptied.", "تم إفراغ محذوفات الخزنة."), Toast.LENGTH_SHORT).show()
+                            else {
+                                CrashReportManager.recordEvent(context, "Vault trash cleanup failed for $cleanupFailures item(s)")
+                                Toast.makeText(context, AppLanguage.text(context, "Trash emptied, but $cleanupFailures stored file(s) could not be physically removed.", "تم إفراغ سلة المحذوفات، لكن تعذّر حذف $cleanupFailures ملفًا مخزنًا فعليًا."), Toast.LENGTH_LONG).show()
+                            }
+                        } else Toast.makeText(context, AppLanguage.text(context, "Could not empty vault trash. Your files were kept.", "تعذّر إفراغ محذوفات الخزنة. تم الاحتفاظ بملفاتك."), Toast.LENGTH_LONG).show()
+                    }
+                }
+                showEmptyTrashDialog = false
             }
         )
     }
