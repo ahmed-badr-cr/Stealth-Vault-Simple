@@ -1,4 +1,15 @@
 package com.stealth.vaultnotes
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.runtime.derivedStateOf
 
 import android.content.Context
 import android.net.Uri
@@ -300,13 +311,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private fun daysRemainingInPublicTrash(trashedAt: Long?): Long {
-    if (trashedAt == null) return 30L
-    val dayMs = TimeUnit.DAYS.toMillis(1)
-    val remainingMillis = (30L * dayMs) - (System.currentTimeMillis() - trashedAt)
-    if (remainingMillis <= 0L) return 0L
-    return ((remainingMillis + dayMs - 1L) / dayMs).coerceIn(1L, 30L)
-}
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
@@ -436,141 +440,45 @@ fun StealthNotesApp(
 
     // 1. شاشة الإعداد الأول (First Run) لتحديد الكلمة السرية
     if (isFirstRun) {
-        var newPasscode by remember { mutableStateOf("") }
-        var confirmPasscode by remember { mutableStateOf("") }
-        var showPass by remember { mutableStateOf(false) }
         var isSavingPasscode by remember { mutableStateOf(false) }
-        val confirmFocusRequester = remember { FocusRequester() }
 
-        fun submitSetupPasscode() {
-            if (isSavingPasscode) return
-            val cleanPass = newPasscode.trim()
-            val cleanConfirm = confirmPasscode.trim()
-            when {
-                cleanPass.isEmpty() -> Toast.makeText(context, AppLanguage.text(context, "Please enter a passcode.", "يرجى إدخال رمز المرور."), Toast.LENGTH_SHORT).show()
-                cleanPass != cleanConfirm -> Toast.makeText(context, AppLanguage.text(context, "Passcodes do not match.", "رمزا المرور غير متطابقين."), Toast.LENGTH_SHORT).show()
-                else -> {
-                    isSavingPasscode = true
-                    scope.launch {
-                        val saved = withContext(Dispatchers.IO) {
-                            try { SecurityCrypto.setPasscode(context, cleanPass); true } catch (_: Exception) { false }
-                        }
-                        if (saved) isFirstRun = false else {
-                            isSavingPasscode = false
-                            Toast.makeText(context, AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."), Toast.LENGTH_LONG).show()
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val isWideLayout = isWideScreenWidth(maxWidth)
+
+            FirstRunPasscodeSetupScreen(
+                context = context,
+                isWideLayout = isWideLayout,
+                currentLanguage = selectedLanguage,
+                isSavingPasscode = isSavingPasscode,
+                onSelectLanguage = { newLang ->
+                    if (newLang != AppLanguage.getLanguage(context)) {
+                        AppLanguage.setLanguage(context, newLang)
+                        Locale.setDefault(Locale.forLanguageTag(newLang))
+                        selectedLanguage = newLang
+                        onLanguageChanged(newLang)
+                    }
+                },
+                onSubmitPasscode = { cleanPass ->
+                    if (!isSavingPasscode && cleanPass.isNotEmpty()) {
+                        isSavingPasscode = true
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                try { SecurityCrypto.setPasscode(context, cleanPass); true } catch (_: Exception) { false }
+                            }
+                            if (saved) {
+                                isFirstRun = false
+                            } else {
+                                isSavingPasscode = false
+                                Toast.makeText(
+                                    context,
+                                    AppLanguage.text(context, "Could not initialize secure storage. Please try again.", "تعذّر تهيئة التخزين الآمن. حاول مرة أخرى."),
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        Surface(modifier = Modifier.fillMaxSize(), color = AmoledPalette.Canvas) {
-            Column(
-                modifier = Modifier.fillMaxSize()
-                    .statusBarsPadding()
-                    .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.ime))
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 28.dp, vertical = 36.dp),
-                verticalArrangement = Arrangement.Center,
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(104.dp)
-                        .background(AmoledPalette.AccentMuted, RoundedCornerShape(32.dp))
-                        .border(1.dp, AmoledPalette.Border, RoundedCornerShape(32.dp)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.EditNote, contentDescription = null, tint = AmoledPalette.Accent, modifier = Modifier.size(58.dp))
-                }
-                Spacer(Modifier.height(30.dp))
-                Text(
-                    AppLanguage.text(context, "Welcome to Notes Pro", "مرحبًا بك في Notes Pro"),
-                    color = AmoledPalette.TextPrimary,
-                    fontSize = 27.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    AppLanguage.text(context, "To secure your workspace, set your secret passcode now (letters, numbers, or symbols). Type it in the Search bar anytime to open your private vault.", "لتأمين مساحة العمل، أنشئ رمز المرور السري الآن (حروف أو أرقام أو رموز). اكتب الرمز في شريط البحث في أي وقت لفتح خزنتك الخاصة."),
-                    color = AmoledPalette.TextSecondary,
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(Modifier.height(32.dp))
-                OutlinedTextField(
-                    value = newPasscode,
-                    onValueChange = { newPasscode = it },
-                    label = { Text(AppLanguage.text(context, "Secret passcode", "رمز المرور السري")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { confirmFocusRequester.requestFocus() }),
-                    trailingIcon = {
-                        IconButton(onClick = { showPass = !showPass }) {
-                            Icon(
-                                if (showPass) Icons.Default.VisibilityOff else Icons.Default.Visibility,
-                                contentDescription = AppLanguage.text(context, "Toggle visibility", "إظهار أو إخفاء رمز المرور"),
-                                tint = AmoledPalette.TextSecondary
-                            )
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AmoledPalette.CardElevated,
-                        unfocusedContainerColor = AmoledPalette.CardElevated,
-                        focusedBorderColor = AmoledPalette.Accent,
-                        unfocusedBorderColor = AmoledPalette.Border,
-                        focusedTextColor = AmoledPalette.TextPrimary,
-                        unfocusedTextColor = AmoledPalette.TextPrimary,
-                        focusedLabelColor = AmoledPalette.Accent,
-                        unfocusedLabelColor = AmoledPalette.TextSecondary
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Spacer(Modifier.height(14.dp))
-                OutlinedTextField(
-                    value = confirmPasscode,
-                    onValueChange = { confirmPasscode = it },
-                    label = { Text(AppLanguage.text(context, "Confirm passcode", "تأكيد رمز المرور")) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(16.dp),
-                    visualTransformation = if (showPass) VisualTransformation.None else PasswordVisualTransformation(),
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrect = false, imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { focusManager.clearFocus(); submitSetupPasscode() }),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = AmoledPalette.CardElevated,
-                        unfocusedContainerColor = AmoledPalette.CardElevated,
-                        focusedBorderColor = AmoledPalette.Accent,
-                        unfocusedBorderColor = AmoledPalette.Border,
-                        focusedTextColor = AmoledPalette.TextPrimary,
-                        unfocusedTextColor = AmoledPalette.TextPrimary,
-                        focusedLabelColor = AmoledPalette.Accent,
-                        unfocusedLabelColor = AmoledPalette.TextSecondary
-                    ),
-                    modifier = Modifier.fillMaxWidth().focusRequester(confirmFocusRequester)
-                )
-                Spacer(Modifier.height(26.dp))
-                Button(
-                    modifier = Modifier.fillMaxWidth().height(54.dp),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = AmoledPalette.Accent,
-                        contentColor = AmoledPalette.OnAccent,
-                        disabledContainerColor = AmoledPalette.AccentMuted,
-                        disabledContentColor = AmoledPalette.Accent
-                    ),
-                    onClick = { submitSetupPasscode() },
-                    enabled = !isSavingPasscode
-                ) {
-                    if (isSavingPasscode) {
-                        CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AmoledPalette.Accent, strokeWidth = 2.dp)
-                    } else {
-                        Text(AppLanguage.text(context, "Get started", "ابدأ الآن"), fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    }
-                }
-            }
+            )
         }
         return
     }
@@ -661,145 +569,213 @@ fun StealthNotesApp(
         }
     }
 
-    Scaffold(
-        snackbarHost = {
-            SnackbarHost(hostState = snackbarHostState) { data ->
-                Snackbar(snackbarData = data, containerColor = AmoledPalette.CardElevated, contentColor = AmoledPalette.TextPrimary, actionColor = AmoledPalette.Accent, shape = RoundedCornerShape(16.dp))
+    var actionSheetNote by remember { mutableStateOf<NoteItem?>(null) }
+
+    fun createNewPublicNote() {
+        val defaultDirection = if (currentLanguage == AppLanguage.ENGLISH) "ltr" else "rtl"
+        val newNote = NoteItem(textDirection = defaultDirection)
+        newNoteId = newNote.id
+        activeNoteForEdit = newNote
+    }
+
+    fun togglePinPublicNote(note: NoteItem) {
+        scope.launch {
+            val saved = mutatePublicNotes { current ->
+                current.map { if (it.id == note.id) it.copy(isPinned = !it.isPinned) else it }
             }
-        },
-        contentWindowInsets = WindowInsets(0, 0, 0, 0),
-        containerColor = AmoledPalette.Canvas,
-        topBar = {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AmoledPalette.Chrome)
-                    .statusBarsPadding()
-                    .padding(start = 20.dp, end = 14.dp, top = 10.dp, bottom = 14.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            if (inTrash) AppLanguage.text(context, "Trash", "المحذوفات")
-                            else AppLanguage.text(context, "My Notes", "ملاحظاتي"),
-                            color = AmoledPalette.TextPrimary,
-                            fontSize = 25.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            if (inTrash) AppLanguage.text(context, "30-day auto-retention", "الاحتفاظ التلقائي لمدة 30 يومًا")
-                            else AppLanguage.text(context, "$activeNotesCount notes in your space", "$activeNotesCount ملاحظة في مساحتك"),
-                            color = AmoledPalette.TextSecondary,
-                            fontSize = 12.sp
-                        )
-                    }
-                    Box {
-                        AmoledCircleIconButton(
-                            onClick = { showOverflowMenu = true },
-                            size = 42.dp
-                        ) {
-                            Icon(Icons.Default.MoreVert, contentDescription = AppLanguage.text(context, "More options", "المزيد"), tint = AmoledPalette.TextPrimary, modifier = Modifier.size(20.dp))
-                        }
-                        MaterialTheme(shapes = MaterialTheme.shapes.copy(extraSmall = RoundedCornerShape(16.dp))) {
-                            DropdownMenu(
-                                expanded = showOverflowMenu,
-                                onDismissRequest = { showOverflowMenu = false },
-                                modifier = Modifier
-                                    .background(AmoledPalette.Card)
-                                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))
-                            ) {
-                            DropdownMenuItem(
-                                text = { Text(AppLanguage.text(context, "App language", "لغة التطبيق"), color = AmoledPalette.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.Language, null, tint = AmoledPalette.Accent) },
-                                onClick = {
-                                    showOverflowMenu = false
-                                    selectedLanguage = AppLanguage.getLanguage(context)
-                                    showLanguageDialog = true
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(AppLanguage.text(context, "Export Notes (JSON)", "تصدير الملاحظات (JSON)"), color = AmoledPalette.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.UploadFile, null, tint = AmoledPalette.Accent) },
-                                enabled = !isLoadingNotes,
-                                onClick = {
-                                    showOverflowMenu = false
-                                    if (isLoadingNotes) return@DropdownMenuItem
-                                    if (StorageRepository.hasPublicNotesReadError()) {
-                                        Toast.makeText(context, AppLanguage.text(context, "Could not export notes.", "تعذّر تصدير الملاحظات."), Toast.LENGTH_SHORT).show()
-                                        return@DropdownMenuItem
-                                    }
-                                    runCatching { exportLauncher.launch("notes_backup.json") }.onFailure {
-                                        Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(AppLanguage.text(context, "Import Notes (JSON)", "استيراد الملاحظات (JSON)"), color = AmoledPalette.TextPrimary) },
-                                leadingIcon = { Icon(Icons.Default.Download, null, tint = AmoledPalette.Accent) },
-                                enabled = !isLoadingNotes,
-                                onClick = {
-                                    showOverflowMenu = false
-                                    if (isLoadingNotes) return@DropdownMenuItem
-                                    runCatching { importLauncher.launch(arrayOf("application/json", "*/*")) }.onFailure {
-                                        Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
-                                    }
-                                }
-                            )
-                            }
-                        }
-                    }
-                }
+            if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun movePublicNoteToTrashWithUndo(note: NoteItem) {
+        scope.launch {
+            val movedAt = System.currentTimeMillis()
+            val saved = mutatePublicNotes { current ->
+                current.map { if (it.id == note.id) it.copy(isTrashed = true, trashedAt = movedAt) else it }
             }
-        },
-        floatingActionButton = {
-            if (!inTrash && !hasReadError && !isLoadingNotes) {
-                FloatingActionButton(
-                    modifier = Modifier.navigationBarsPadding(),
-                    shape = RoundedCornerShape(18.dp),
-                    containerColor = AmoledPalette.Accent,
-                    contentColor = AmoledPalette.OnAccent,
-                    onClick = {
-                        val defaultDirection = if (currentLanguage == AppLanguage.ENGLISH) "ltr" else "rtl"
-                        val newNote = NoteItem(textDirection = defaultDirection)
-                        newNoteId = newNote.id
-                        activeNoteForEdit = newNote
+            if (saved) {
+                snackbarHostState.currentSnackbarData?.dismiss()
+                val result = snackbarHostState.showSnackbar(
+                    message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
+                    actionLabel = AppLanguage.text(context, "Undo", "تراجع"),
+                    duration = SnackbarDuration.Short
+                )
+                if (result == SnackbarResult.ActionPerformed) {
+                    val restored = mutatePublicNotes { current ->
+                        current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it }
                     }
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = AppLanguage.text(context, "New note", "ملاحظة جديدة"))
+                    if (!restored) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
                 }
+            } else {
+                Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
             }
         }
-    ) { padding ->
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .imePadding()
-                .padding(horizontal = 18.dp)
-        ) {
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                modifier = Modifier.fillMaxWidth(),
-                placeholder = { Text(AppLanguage.text(context, "Search notes...", "ابحث في الملاحظات..."), color = AmoledPalette.TextMuted) },
-                leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, tint = AmoledPalette.TextSecondary) },
-                trailingIcon = {
-                    if (searchQuery.isNotEmpty()) {
-                        IconButton(onClick = { searchQuery = "" }) {
-                            Icon(Icons.Default.Clear, contentDescription = AppLanguage.text(context, "Clear search", "مسح البحث"), tint = AmoledPalette.TextSecondary)
+    }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isWideLayout = isWideScreenWidth(maxWidth)
+        var useGridLayout by remember(isWideLayout) {
+            mutableStateOf(PublicNotesPrefs.getUseGridLayout(context, defaultValue = isWideLayout))
+        }
+        val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
+        val isScrolled by remember {
+            derivedStateOf { gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 0 }
+        }
+        val isArabic = selectedLanguage == AppLanguage.ARABIC
+        val nowMs = remember(displayedNotes, showTrashBin, selectedLanguage) { System.currentTimeMillis() }
+        val notesById = remember(displayedNotes) { displayedNotes.associateBy { it.id } }
+        val cardModels = remember(displayedNotes, showTrashBin, isArabic, nowMs) {
+            displayedNotes.map { note ->
+                val daysLeft = if (showTrashBin) computeTrashDaysRemaining(note.trashedAt, nowMs) else 0L
+                PublicNoteCardModel(
+                    id = note.id,
+                    title = note.title,
+                    isTitleBlank = note.title.isBlank(),
+                    preview = note.plainTextPreview,
+                    formattedTimestamp = formatRelativeNoteTimestamp(note.updatedAt, nowMs, isArabic),
+                    isPinned = note.isPinned,
+                    inTrash = showTrashBin,
+                    isRtl = isNoteRtl(note.textDirection),
+                    hasDrawing = hasNoteDrawing(note.drawingPathsJson),
+                    daysLeft = daysLeft,
+                    isTrashUrgent = showTrashBin && isTrashUrgent(daysLeft)
+                )
+            }
+        }
+        val pinnedCardModels: List<PublicNoteCardModel>
+        val otherCardModels: List<PublicNoteCardModel>
+        val showPinnedSections: Boolean
+        remember(cardModels, showTrashBin) {
+            val partitioned = cardModels.partition { it.isPinned }
+            Triple(
+                partitioned.first,
+                partitioned.second,
+                !showTrashBin && partitioned.first.isNotEmpty() && partitioned.second.isNotEmpty()
+            )
+        }.also { sections ->
+            pinnedCardModels = sections.first
+            otherCardModels = sections.second
+            showPinnedSections = sections.third
+        }
+        val pinnedLabel = remember(selectedLanguage) { AppLanguage.text(context, "Pinned", "مثبّتة") }
+        val untitledLabel = remember(selectedLanguage) { AppLanguage.text(context, "Untitled note", "ملاحظة بدون عنوان") }
+        val restoreLabel = remember(selectedLanguage) { AppLanguage.text(context, "Restore", "استعادة") }
+        val deleteForeverLabel = remember(selectedLanguage) { AppLanguage.text(context, "Delete forever", "حذف نهائي") }
+        val onCardClick: (String) -> Unit = remember(showTrashBin, notesById) {
+            { noteId -> if (!showTrashBin) notesById[noteId]?.let { activeNoteForEdit = it } }
+        }
+        val onCardLongClick: (String) -> Unit = remember(notesById) {
+            { noteId -> notesById[noteId]?.let { actionSheetNote = it } }
+        }
+        val onCardRestore: (String) -> Unit = remember(notesById) {
+            { noteId -> notesById[noteId]?.let { restorePublicNote(it) } }
+        }
+        val onCardDeleteForever: (String) -> Unit = remember(notesById) {
+            { noteId -> notePendingPermanentDelete = notesById[noteId] }
+        }
+
+        Scaffold(
+            snackbarHost = {
+                SnackbarHost(
+                    hostState = snackbarHostState,
+                    modifier = Modifier.navigationBarsPadding().imePadding()
+                ) { data ->
+                    Snackbar(
+                        modifier = Modifier
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                            .border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp)),
+                        shape = RoundedCornerShape(16.dp),
+                        containerColor = AmoledPalette.CardElevated,
+                        contentColor = AmoledPalette.TextPrimary,
+                        action = data.visuals.actionLabel?.let { label ->
+                            {
+                                TextButton(onClick = { data.performAction() }) {
+                                    Text(label, color = AmoledPalette.Accent, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    ) {
+                        Text(data.visuals.message, color = AmoledPalette.TextPrimary)
+                    }
+                }
+            },
+            contentWindowInsets = WindowInsets(0, 0, 0, 0),
+            containerColor = AmoledPalette.Canvas,
+            topBar = {
+                PublicNotesTopBar(
+                    context = context,
+                    showTrashBin = showTrashBin,
+                    isScrolledProvider = { isScrolled },
+                    isGridMode = useGridLayout,
+                    activeNotesCount = activeNotesCount,
+                    trashedNotesCount = trashedNotesCount,
+                    showOverflowMenu = showOverflowMenu,
+                    onExitTrash = { showTrashBin = false },
+                    onToggleGridMode = {
+                        val next = !useGridLayout
+                        useGridLayout = next
+                        PublicNotesPrefs.setUseGridLayout(context, next)
+                    },
+                    onOverflowMenuChange = { showOverflowMenu = it },
+                    onOpenLanguageDialog = {
+                        selectedLanguage = AppLanguage.getLanguage(context)
+                        showLanguageDialog = true
+                    },
+                    onExportJson = {
+                        if (isLoadingNotes) return@PublicNotesTopBar
+                        if (StorageRepository.hasPublicNotesReadError()) {
+                            Toast.makeText(context, AppLanguage.text(context, "Could not export notes.", "تعذّر تصدير الملاحظات."), Toast.LENGTH_SHORT).show()
+                            return@PublicNotesTopBar
+                        }
+                        runCatching { exportLauncher.launch("notes_backup.json") }.onFailure {
+                            Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    onImportJson = {
+                        if (isLoadingNotes) return@PublicNotesTopBar
+                        runCatching { importLauncher.launch(arrayOf("application/json", "*/*")) }.onFailure {
+                            Toast.makeText(context, AppLanguage.text(context, "Could not open file picker.", "تعذّر فتح منتقي الملفات."), Toast.LENGTH_SHORT).show()
                         }
                     }
-                },
-                singleLine = true,
-                shape = RoundedCornerShape(28.dp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrect = false),
-                keyboardActions = KeyboardActions(
-                    onSearch = {
-                        if (isVaultUnlockProgressActive()) return@KeyboardActions
+                )
+            },
+            floatingActionButton = {
+                AnimatedVisibility(
+                    visible = !showTrashBin && !hasReadError,
+                    enter = scaleIn() + fadeIn(),
+                    exit = scaleOut() + fadeOut()
+                ) {
+                    ExtendedFloatingActionButton(
+                        onClick = { createNewPublicNote() },
+                        expanded = !isScrolled,
+                        icon = {
+                            Icon(Icons.Default.Add, contentDescription = AppLanguage.text(context, "New note", "ملاحظة جديدة"))
+                        },
+                        text = {
+                            Text(AppLanguage.text(context, "New note", "ملاحظة جديدة"), fontWeight = FontWeight.SemiBold)
+                        },
+                        containerColor = AmoledPalette.Accent,
+                        contentColor = AmoledPalette.OnAccent,
+                        shape = RoundedCornerShape(18.dp)
+                    )
+                }
+            }
+        ) { padding ->
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .imePadding()
+                    .padding(horizontal = 18.dp)
+            ) {
+                PublicNotesSearchAndTabsBar(
+                    context = context,
+                    isWideLayout = isWideLayout,
+                    searchQuery = searchQuery,
+                    onSearchQueryChange = { searchQuery = it },
+                    onClearSearch = { searchQuery = "" },
+                    onSearchSubmit = {
+                        if (isVaultUnlockProgressActive()) return@PublicNotesSearchAndTabsBar
                         val candidate = searchQuery.trim()
                         if (candidate.isNotEmpty()) {
                             scope.launch {
@@ -863,253 +839,126 @@ fun StealthNotesApp(
                         } else {
                             focusManager.clearFocus()
                         }
-                    }
-                ),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedContainerColor = AmoledPalette.CardElevated,
-                    unfocusedContainerColor = AmoledPalette.CardElevated,
-                    focusedBorderColor = AmoledPalette.Accent,
-                    unfocusedBorderColor = AmoledPalette.Border,
-                    focusedTextColor = AmoledPalette.TextPrimary,
-                    unfocusedTextColor = AmoledPalette.TextPrimary,
-                    focusedPlaceholderColor = AmoledPalette.TextMuted,
-                    unfocusedPlaceholderColor = AmoledPalette.TextMuted,
-                    cursorColor = AmoledPalette.Accent
+                    },
+                    matchCount = displayedNotes.size,
+                    showTrashBin = showTrashBin,
+                    activeNotesCount = activeNotesCount,
+                    trashedNotesCount = trashedNotesCount,
+                    onSelectTrashTab = { showTrashBin = it }
                 )
-            )
 
-            Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(AmoledPalette.Card, RoundedCornerShape(16.dp))
-                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(16.dp))
-                    .padding(4.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                val activeLabel = AppLanguage.text(context, "Notes", "الملاحظات")
-                val trashLabel = AppLanguage.text(context, "Trash", "المحذوفات")
-                listOf(
-                    Triple(false, activeLabel, activeNotesCount),
-                    Triple(true, trashLabel, trashedNotesCount)
-                ).forEach { (trashTab, label, count) ->
-                    val selected = inTrash == trashTab
-                    val tint = if (trashTab) AmoledPalette.Danger else AmoledPalette.Accent
-                    val fill = if (selected) {
-                        if (trashTab) AmoledPalette.DangerMuted else AmoledPalette.AccentMuted
-                    } else AmoledPalette.Card
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(fill, RoundedCornerShape(12.dp))
-                            .combinedClickable(onClick = { showTrashBin = trashTab })
-                            .padding(vertical = 11.dp, horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Icon(
-                            if (trashTab) Icons.Default.DeleteOutline else Icons.Default.Description,
-                            contentDescription = null,
-                            tint = if (selected) tint else AmoledPalette.TextMuted,
-                            modifier = Modifier.size(17.dp)
-                        )
-                        Spacer(Modifier.width(7.dp))
-                        Text(label, color = if (selected) tint else AmoledPalette.TextSecondary, fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium, fontSize = 13.sp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(count.toString(), color = if (selected) tint else AmoledPalette.TextMuted, fontSize = 12.sp)
-                    }
-                }
-            }
+                PublicTrashRetentionBanner(
+                    context = context,
+                    visible = showTrashBin,
+                    hasTrashedNotes = trashedNotesCount > 0,
+                    onEmptyTrashClick = { showEmptyPublicTrashDialog = true },
+                    modifier = Modifier.padding(top = 10.dp)
+                )
 
-            if (inTrash && trashedNotesCount > 0) {
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(AmoledPalette.DangerMuted, RoundedCornerShape(16.dp))
-                        .border(1.dp, AmoledPalette.Danger.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
-                        .padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(AppLanguage.text(context, "Trash retention", "مدة الاحتفاظ"), color = AmoledPalette.Danger, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
-                        Text(AppLanguage.text(context, "Items are automatically removed after 30 days.", "تُحذف العناصر تلقائيًا بعد 30 يومًا."), color = AmoledPalette.TextSecondary, fontSize = 11.sp)
-                    }
-                    TextButton(onClick = { showEmptyPublicTrashDialog = true }) {
-                        Text(AppLanguage.text(context, "Empty Trash", "إفراغ السلة"), color = AmoledPalette.Danger, fontWeight = FontWeight.Bold)
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-            if (displayedNotes.isEmpty()) {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Box(modifier = Modifier.fillMaxSize()) {
                     if (isLoadingNotes) {
-                        CircularProgressIndicator(color = AmoledPalette.Accent)
-                    } else if (readError) {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            shape = AmoledCardShape,
-                            border = BorderStroke(1.dp, AmoledPalette.Danger.copy(alpha = 0.45f)),
-                            colors = CardDefaults.cardColors(containerColor = AmoledPalette.DangerMuted)
-                        ) {
-                            Column(Modifier.padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                Icon(Icons.Default.Shield, contentDescription = null, tint = AmoledPalette.Danger, modifier = Modifier.size(34.dp))
-                                Spacer(Modifier.height(12.dp))
-                                Text(
-                                    AppLanguage.text(context, "Notes could not be read safely. Existing data has been protected; do not clear app data.", "تعذّرت قراءة الملاحظات بأمان. تمت حماية البيانات الحالية؛ لا تمسح بيانات التطبيق."),
-                                    color = AmoledPalette.TextPrimary, fontSize = 13.sp
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Button(
-                                    onClick = { isLoadingNotes = true; scope.launch { reloadPublicNotes() } },
-                                    shape = RoundedCornerShape(50),
-                                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.CardElevated, contentColor = AmoledPalette.Accent),
-                                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                                ) { Text(AppLanguage.text(context, "Retry", "إعادة المحاولة"), fontWeight = FontWeight.SemiBold) }
-                            }
-                        }
+                        CircularProgressIndicator(
+                            color = AmoledPalette.Accent,
+                            modifier = Modifier.align(Alignment.Center)
+                        )
+                    } else if (displayedNotes.isEmpty()) {
+                        PublicNotesEmptyState(
+                            context = context,
+                            isTrash = showTrashBin,
+                            isSearching = searchQuery.isNotBlank(),
+                            hasReadError = hasReadError,
+                            onCreateNote = { createNewPublicNote() },
+                            onClearSearch = { searchQuery = "" },
+                            modifier = Modifier.align(Alignment.Center)
+                        )
                     } else {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            Box(
-                                modifier = Modifier
-                                    .size(76.dp)
-                                    .background(AmoledPalette.CardElevated, RoundedCornerShape(26.dp))
-                                    .border(1.dp, AmoledPalette.Border, RoundedCornerShape(26.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    if (inTrash) Icons.Default.DeleteOutline else Icons.Default.NoteAdd,
-                                    contentDescription = null,
-                                    tint = AmoledPalette.Accent,
-                                    modifier = Modifier.size(34.dp)
-                                )
-                            }
-                            Spacer(Modifier.height(16.dp))
-                            Text(
-                                when {
-                                    searchQuery.isNotBlank() -> AppLanguage.text(context, "No matching notes", "لا توجد ملاحظات مطابقة")
-                                    inTrash -> AppLanguage.text(context, "Trash is empty", "سلة المحذوفات فارغة")
-                                    else -> AppLanguage.text(context, "No notes yet. Tap + to create one.", "لا توجد ملاحظات بعد. اضغط + لإنشاء ملاحظة.")
-                                },
-                                color = AmoledPalette.TextSecondary,
-                                fontSize = 14.sp
-                            )
-                        }
-                    }
-                }
-            } else {
-                LazyColumn(
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                    contentPadding = PaddingValues(bottom = 92.dp + navBarBottom)
-                ) {
-                    items(displayedNotes, key = { it.id }) { note ->
-                        Card(
-                            shape = AmoledCardShape,
-                            border = BorderStroke(1.dp, AmoledPalette.Border),
-                            colors = CardDefaults.cardColors(containerColor = AmoledPalette.Card),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(AmoledCardShape)
-                                .combinedClickable(
-                                    onClick = {
-                                        if (!inTrash) activeNoteForEdit = note
-                                    },
-                                    onLongClick = {
-                                        val movingToTrash = !inTrash
-                                        scope.launch {
-                                            val saved = mutatePublicNotes { current ->
-                                                current.map { if (it.id == note.id) {
-                                                    if (movingToTrash) it.copy(isTrashed = true, trashedAt = System.currentTimeMillis())
-                                                    else it.copy(isTrashed = false, trashedAt = null)
-                                                } else it }
-                                            }
-                                            if (saved && movingToTrash) {
-                                                snackbarHostState.currentSnackbarData?.dismiss()
-                                                val result = snackbarHostState.showSnackbar(
-                                                    message = AppLanguage.text(context, "Moved to Trash (30 days)", "نُقلت إلى المحذوفات (30 يومًا)"),
-                                                    actionLabel = AppLanguage.text(context, "Undo", "تراجع"), duration = SnackbarDuration.Short
-                                                )
-                                                if (result == SnackbarResult.ActionPerformed) {
-                                                    val undoSaved = mutatePublicNotes { current -> current.map { if (it.id == note.id) it.copy(isTrashed = false, trashedAt = null) else it } }
-                                                    if (!undoSaved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                                                }
-                                            } else if (saved) Toast.makeText(context, AppLanguage.text(context, "Note restored ✅", "تمت استعادة الملاحظة ✅"), Toast.LENGTH_SHORT).show()
-                                            else Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                                        }
-                                    }
-                                )
+                        androidx.compose.foundation.lazy.grid.LazyVerticalGrid(
+                            state = gridState,
+                            columns = androidx.compose.foundation.lazy.grid.GridCells.Fixed(if (useGridLayout) 2 else 1),
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(top = 10.dp, bottom = 96.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
-                            Column(Modifier.fillMaxWidth().padding(16.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = note.title.ifBlank { AppLanguage.text(context, "Untitled", "بلا عنوان") },
-                                        color = AmoledPalette.TextPrimary,
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 16.5.sp,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.weight(1f)
+                            if (showPinnedSections) {
+                                item(
+                                    key = "section_pinned",
+                                    span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
+                                    PublicNotesSectionHeader(
+                                        pinnedLabel,
+                                        isPinnedSection = true
                                     )
-                                    if (note.isPinned && !inTrash) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Row(
-                                            modifier = Modifier
-                                                .background(AmoledPalette.PinAmber.copy(alpha = 0.12f), RoundedCornerShape(50))
-                                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(Icons.Default.PushPin, contentDescription = AppLanguage.text(context, "Pinned", "مثبّتة"), tint = AmoledPalette.PinAmber, modifier = Modifier.size(13.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text(AppLanguage.text(context, "Pinned", "مثبّتة"), color = AmoledPalette.PinAmber, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-                                    }
                                 }
-                                Spacer(Modifier.height(8.dp))
-                                val cardPreview = remember(note.id, note.updatedAt, note.plainTextPreview) {
-                                    buildNoteCardPreview(note.plainTextPreview)
-                                }
-                                Text(
-                                    text = cardPreview.ifBlank { AppLanguage.text(context, "Empty note...", "ملاحظة فارغة...") },
-                                    color = AmoledPalette.TextSecondary,
-                                    fontSize = 13.sp,
-                                    lineHeight = 19.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(12.dp))
-                                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                                    val daysLeft = daysRemainingInPublicTrash(note.trashedAt)
-                                    val formattedDate = remember(note.updatedAt, currentLanguage) {
-                                        dateFormatter.format(Date(note.updatedAt))
-                                    }
-                                    Text(
-                                        formattedDate + if (inTrash) AppLanguage.text(context, " • " + daysLeft + "d left", " • متبقي " + daysLeft + " يوم") else "",
-                                        color = AmoledPalette.TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f),
-                                        maxLines = 1, overflow = TextOverflow.Ellipsis
+                                items(
+                                    pinnedCardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
+                                    PublicNoteCard(
+                                        model = model,
+                                        isGridMode = useGridLayout,
+                                        isArabic = isArabic,
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
                                     )
-                                    if (inTrash) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                                            Row(
-                                                modifier = Modifier.clip(RoundedCornerShape(50.dp))
-                                                    .background(AmoledPalette.SuccessMuted, RoundedCornerShape(50.dp))
-                                                    .border(1.dp, AmoledPalette.Success.copy(alpha = 0.35f), RoundedCornerShape(50.dp))
-                                                    .clickable { restorePublicNote(note) }
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                Icon(Icons.Default.Restore, contentDescription = null, tint = AmoledPalette.Success, modifier = Modifier.size(13.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(AppLanguage.text(context, "Restore", "استعادة"), color = AmoledPalette.Success, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                            }
-                                            AmoledCircleIconButton(onClick = { notePendingPermanentDelete = note }, size = 36.dp,
-                                                containerColor = AmoledPalette.DangerMuted, borderColor = AmoledPalette.Danger.copy(alpha = 0.35f)) {
-                                                Icon(Icons.Default.DeleteForever, contentDescription = AppLanguage.text(context, "Delete permanently", "حذف نهائي"), tint = AmoledPalette.Danger, modifier = Modifier.size(18.dp))
-                                            }
-                                        }
-                                    }
+                                }
+                                item(
+                                    key = "section_others",
+                                    span = { androidx.compose.foundation.lazy.grid.GridItemSpan(maxLineSpan) },
+                                    contentType = "section_header"
+                                ) {
+                                    PublicNotesSectionHeader(
+                                        AppLanguage.text(context, "Others", "أخرى"),
+                                        isPinnedSection = false,
+                                        modifier = Modifier.padding(top = 6.dp)
+                                    )
+                                }
+                                items(
+                                    otherCardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
+                                    PublicNoteCard(
+                                        model = model,
+                                        isGridMode = useGridLayout,
+                                        isArabic = isArabic,
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
+                                    )
+                                }
+                            } else {
+                                items(
+                                    cardModels,
+                                    key = { it.id },
+                                    contentType = { if (it.inTrash) "trash_card" else if (it.isPinned) "pinned_card" else "note_card" }
+                                ) { model ->
+                                    PublicNoteCard(
+                                        model = model,
+                                        isGridMode = useGridLayout,
+                                        isArabic = isArabic,
+                                        pinnedLabel = pinnedLabel,
+                                        untitledLabel = untitledLabel,
+                                        restoreContentDescription = restoreLabel,
+                                        deleteForeverContentDescription = deleteForeverLabel,
+                                        onClick = onCardClick,
+                                        onLongClick = onCardLongClick,
+                                        onRestoreClick = onCardRestore,
+                                        onDeleteForeverClick = onCardDeleteForever
+                                    )
                                 }
                             }
                         }
@@ -1117,140 +966,81 @@ fun StealthNotesApp(
                 }
             }
         }
-    }
 
-    notePendingPermanentDelete?.let { note ->
-        AlertDialog(
-            onDismissRequest = { notePendingPermanentDelete = null },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = { Text(AppLanguage.text(context, "Delete note permanently?", "حذف الملاحظة نهائيًا؟"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold) },
-            text = { Text(AppLanguage.text(context, "This note will be permanently deleted and cannot be restored.", "سيتم حذف هذه الملاحظة نهائيًا ولن يمكن استعادتها."), color = AmoledPalette.TextSecondary) },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
-                    onClick = {
-                        notePendingPermanentDelete = null
-                        scope.launch {
-                            val saved = mutatePublicNotes { current -> current.filterNot { it.id == note.id } }
-                            if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                ) { Text(AppLanguage.text(context, "Delete permanently", "حذف نهائي"), fontWeight = FontWeight.Bold) }
-            },
-            dismissButton = {
-                TextButton(onClick = { notePendingPermanentDelete = null }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
+        actionSheetNote?.let { sheetNote ->
+            PublicNoteActionSheet(
+                context = context,
+                note = sheetNote,
+                inTrash = showTrashBin,
+                onDismiss = { actionSheetNote = null },
+                onTogglePin = {
+                    val target = sheetNote
+                    actionSheetNote = null
+                    togglePinPublicNote(target)
+                },
+                onMoveToTrash = {
+                    val target = sheetNote
+                    actionSheetNote = null
+                    movePublicNoteToTrashWithUndo(target)
+                },
+                onRestore = {
+                    val target = sheetNote
+                    actionSheetNote = null
+                    restorePublicNote(target)
+                },
+                onRequestPermanentDelete = {
+                    val target = sheetNote
+                    actionSheetNote = null
+                    notePendingPermanentDelete = target
                 }
-            }
-        )
-    }
+            )
+        }
 
-    if (showLanguageDialog) {
-        AlertDialog(
-            onDismissRequest = { showLanguageDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = {
-                Text(AppLanguage.text(context, "App language", "لغة التطبيق"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (selectedLanguage == AppLanguage.ARABIC) AmoledPalette.AccentMuted else AmoledPalette.CardElevated, RoundedCornerShape(14.dp))
-                            .combinedClickable(onClick = { selectedLanguage = AppLanguage.ARABIC })
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = selectedLanguage == AppLanguage.ARABIC,
-                            onClick = { selectedLanguage = AppLanguage.ARABIC },
-                            colors = RadioButtonDefaults.colors(selectedColor = AmoledPalette.Accent, unselectedColor = AmoledPalette.TextMuted)
-                        )
-                        Text("العربية", color = AmoledPalette.TextPrimary)
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (selectedLanguage == AppLanguage.ENGLISH) AmoledPalette.AccentMuted else AmoledPalette.CardElevated, RoundedCornerShape(14.dp))
-                            .combinedClickable(onClick = { selectedLanguage = AppLanguage.ENGLISH })
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        RadioButton(
-                            selected = selectedLanguage == AppLanguage.ENGLISH,
-                            onClick = { selectedLanguage = AppLanguage.ENGLISH },
-                            colors = RadioButtonDefaults.colors(selectedColor = AmoledPalette.Accent, unselectedColor = AmoledPalette.TextMuted)
-                        )
-                        Text("English", color = AmoledPalette.TextPrimary)
+        notePendingPermanentDelete?.let { note ->
+            PublicPermanentDeleteDialog(
+                context = context,
+                noteTitle = note.title,
+                onDismiss = { notePendingPermanentDelete = null },
+                onConfirm = {
+                    notePendingPermanentDelete = null
+                    scope.launch {
+                        val saved = mutatePublicNotes { current -> current.filterNot { it.id == note.id } }
+                        if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
                     }
                 }
-            },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Accent, contentColor = AmoledPalette.OnAccent),
-                    onClick = {
-                        showLanguageDialog = false
-                        if (selectedLanguage != AppLanguage.getLanguage(context)) {
-                            // Persist and apply the in-app language immediately.
-                            // Launcher label is synchronized later in MainActivity.onStop().
-                            AppLanguage.setLanguage(context, selectedLanguage)
-                            Locale.setDefault(Locale.forLanguageTag(selectedLanguage))
-                            onLanguageChanged(selectedLanguage)
-                        }
-                    }
-                ) {
-                    Text(AppLanguage.text(context, "Apply", "تطبيق"), fontWeight = FontWeight.Bold)
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showLanguageDialog = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
-                }
-            }
-        )
-    }
+            )
+        }
 
-    if (showEmptyPublicTrashDialog) {
-        AlertDialog(
-            onDismissRequest = { showEmptyPublicTrashDialog = false },
-            shape = AmoledDialogShape,
-            containerColor = AmoledPalette.Card,
-            tonalElevation = 0.dp,
-            title = {
-                Text(AppLanguage.text(context, "Empty Trash Permanently?", "إفراغ سلة المحذوفات نهائيًا؟"), color = AmoledPalette.TextPrimary, fontWeight = FontWeight.Bold)
-            },
-            text = {
-                Text(AppLanguage.text(context, "All trashed notes will be permanently deleted.", "سيتم حذف جميع الملاحظات الموجودة في سلة المحذوفات نهائيًا."), color = AmoledPalette.TextSecondary)
-            },
-            confirmButton = {
-                Button(
-                    shape = RoundedCornerShape(50),
-                    colors = ButtonDefaults.buttonColors(containerColor = AmoledPalette.Danger, contentColor = AmoledPalette.OnAccent),
-                    onClick = {
-                        showEmptyPublicTrashDialog = false
-                        scope.launch {
-                            val saved = mutatePublicNotes { current -> current.filterNot { it.isTrashed } }
-                            if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
-                        }
+        if (showLanguageDialog) {
+            PublicLanguageDialog(
+                context = context,
+                selectedLanguage = selectedLanguage,
+                onSelectOption = { selectedLanguage = it },
+                onDismiss = { showLanguageDialog = false },
+                onApply = {
+                    showLanguageDialog = false
+                    if (selectedLanguage != AppLanguage.getLanguage(context)) {
+                        AppLanguage.setLanguage(context, selectedLanguage)
+                        Locale.setDefault(Locale.forLanguageTag(selectedLanguage))
+                        onLanguageChanged(selectedLanguage)
                     }
-                ) {
-                    Text(AppLanguage.text(context, "Delete All", "حذف الكل"), fontWeight = FontWeight.Bold)
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { showEmptyPublicTrashDialog = false }) {
-                    Text(AppLanguage.text(context, "Cancel", "إلغاء"), color = AmoledPalette.TextSecondary)
+            )
+        }
+
+        if (showEmptyPublicTrashDialog) {
+            PublicEmptyTrashDialog(
+                context = context,
+                trashedCount = trashedNotesCount,
+                onDismiss = { showEmptyPublicTrashDialog = false },
+                onConfirm = {
+                    showEmptyPublicTrashDialog = false
+                    scope.launch {
+                        val saved = mutatePublicNotes { current -> current.filterNot { it.isTrashed } }
+                        if (!saved) Toast.makeText(context, AppLanguage.text(context, "Could not update notes.", "تعذّر تحديث الملاحظات."), Toast.LENGTH_SHORT).show()
+                    }
                 }
-            }
-        )
+            )
+        }
     }
 }
